@@ -73,7 +73,7 @@ validate_config_values() {
     done
 
     # Validate positive integer settings (reject 0 and leading-zero forms)
-    for var in KEEP_BACKUPS LOCAL_KEEP_BACKUPS CRON_LOG_MAX_BYTES CRON_LOG_ARCHIVES; do
+    for var in KEEP_BACKUPS LOCAL_KEEP_BACKUPS CRON_LOG_MAX_BYTES CRON_LOG_ARCHIVES SCAN_STALL_TIMEOUT; do
         local value="${!var:-}"
         if [[ -n "$value" ]] && ! [[ "$value" =~ ^[1-9][0-9]*$ ]]; then
             echo "Error: $var must be a positive integer, got: $value" >&2

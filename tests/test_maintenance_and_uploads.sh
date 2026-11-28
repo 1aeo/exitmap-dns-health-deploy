@@ -562,12 +562,134 @@ EOF
     fi
 }
 
+test_bootstrap_and_failure_hardening() {
+    local box
+    box=$(make_sandbox "hardening")
+
+    # 1. prepare_tor_dir enforces 700 on non-sticky parent dirs and preserves sticky dirs
+    local nonsticky_parent="$box/nonsticky"
+    local sticky_parent="$box/sticky"
+    mkdir -p "$nonsticky_parent" "$sticky_parent"
+    chmod 775 "$nonsticky_parent"
+    chmod 1777 "$sticky_parent"
+    # shellcheck disable=SC2016
+    env EXITMAP_TEST_MODE=1 bash -c '
+        source "$1"
+        prepare_tor_dir "$2/tor1"
+        prepare_tor_dir "$3/tor2"
+    ' _ "$box/scripts/run-dns-validation.sh" "$nonsticky_parent" "$sticky_parent" >/dev/null 2>&1
+    if [[ "$(stat -c '%a' "$nonsticky_parent")" == "700" ]] &&        [[ "$(stat -c '%a' "$nonsticky_parent/tor1")" == "700" ]] &&        [[ "$(stat -c '%a' "$sticky_parent")" == "1777" ]]; then
+        pass "prepare_tor_dir enforces 700 on non-sticky parents and preserves sticky parents"
+    else
+        fail "prepare_tor_dir parent perms"              "nonsticky=$(stat -c '%a' "$nonsticky_parent") sticky=$(stat -c '%a' "$sticky_parent")"
+        return
+    fi
+
+    # 2. wait_for_bootstrap fails fast on exited/zombie PID and returns 0 if log already shows start
+    local rc_fast=0
+    local start_ts end_ts
+    start_ts=$(date +%s)
+    # shellcheck disable=SC2016
+    env EXITMAP_TEST_MODE=1 TOR_PROGRESS_CHECK_INTERVAL=1 TOR_BOOTSTRAP_TIMEOUT=30 bash -c '
+        source "$1"
+        LOG_DIR="$2/logs"
+        UNIFIED_LOG="$LOG_DIR/test.log"
+        : > "$2/logs/dead.log"
+        bash -c "exit 1" &
+        dead_pid=$!
+        wait_for_bootstrap "$2/logs/dead.log" "DeadInst" "$2/tor_unused" "$dead_pid"
+        rc=$?
+        wait "$dead_pid" 2>/dev/null || true
+        exit $rc
+    ' _ "$box/scripts/run-dns-validation.sh" "$box" >/dev/null 2>&1 || rc_fast=$?
+    end_ts=$(date +%s)
+    if [[ $rc_fast -ne 0 ]] && [[ $((end_ts - start_ts)) -lt 5 ]]; then
+        pass "wait_for_bootstrap fails fast on exited/zombie child PID"
+    else
+        fail "wait_for_bootstrap fail-fast" "rc=$rc_fast elapsed=$((end_ts - start_ts))s"
+        return
+    fi
+
+    local rc_ok=0
+    # shellcheck disable=SC2016
+    env EXITMAP_TEST_MODE=1 TOR_PROGRESS_CHECK_INTERVAL=1 TOR_BOOTSTRAP_TIMEOUT=30 bash -c '
+        source "$1"
+        LOG_DIR="$2/logs"
+        UNIFIED_LOG="$LOG_DIR/test.log"
+        echo "2026-11-28 00:00:01 exitmap [INFO] Successfully started Tor process (PID=1234)." > "$2/logs/ok.log"
+        bash -c "exit 0" &
+        ok_pid=$!
+        wait "$ok_pid" 2>/dev/null || true
+        wait_for_bootstrap "$2/logs/ok.log" "OkInst" "$2/tor_ok" "$ok_pid"
+    ' _ "$box/scripts/run-dns-validation.sh" "$box" >/dev/null 2>&1 || rc_ok=$?
+    if [[ $rc_ok -eq 0 ]]; then
+        pass "wait_for_bootstrap returns 0 when log shows Successfully started Tor before process exit"
+    else
+        fail "wait_for_bootstrap started-before-exit" "rc=$rc_ok"
+        return
+    fi
+
+    # 3. run_cross_validate_waves skips do_uploads and exits non-zero when all waves fail
+    local upload_marker="$box/upload_called"
+    local rc_wave=0
+    # shellcheck disable=SC2016
+    env EXITMAP_TEST_MODE=1 bash -c '
+        source "$1"
+        TMP_DIR="$2/tmp"
+        OUTPUT_DIR="$2/public"
+        LOG_DIR="$2/logs"
+        UNIFIED_LOG="$LOG_DIR/wave_fail.log"
+        TIMESTAMP="2026-11-28_00-00-00"
+        WAVE_BATCH_SIZE=1
+        WAVE_MAX_RETRIES=1
+        get_all_fingerprints() { printf "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\n" > "$1"; }
+        run_wave_with_retry() { return 1; }
+        do_uploads() { touch "$3"; }
+        run_cross_validate_waves 4
+    ' _ "$box/scripts/run-dns-validation.sh" "$box" "$upload_marker" >/dev/null 2>&1 || rc_wave=$?
+    if [[ $rc_wave -ne 0 && ! -e "$upload_marker" ]]; then
+        pass "run_cross_validate_waves skips do_uploads and returns non-zero when all waves fail"
+    else
+        fail "run_cross_validate_waves failed-run upload guard" "rc=$rc_wave marker=$(ls -la "$upload_marker" 2>/dev/null || echo absent)"
+        return
+    fi
+
+    # 4. SCAN_STALL_TIMEOUT default (360), env override, and validate_config_values checks
+    local default_stall override_stall
+    # shellcheck disable=SC2016
+    default_stall=$(env EXITMAP_TEST_MODE=1 bash -c 'source "$1" >/dev/null; echo "$SCAN_STALL_TIMEOUT"' _ "$box/scripts/run-dns-validation.sh")
+    # shellcheck disable=SC2016
+    override_stall=$(env EXITMAP_TEST_MODE=1 SCAN_STALL_TIMEOUT=420 bash -c 'source "$1" >/dev/null; echo "$SCAN_STALL_TIMEOUT"' _ "$box/scripts/run-dns-validation.sh")
+    if [[ "$default_stall" != "360" || "$override_stall" != "420" ]]; then
+        fail "SCAN_STALL_TIMEOUT default/override" "default=$default_stall override=$override_stall"
+        return
+    fi
+    for bad_cfg in "SCAN_STALL_TIMEOUT=0" "SCAN_STALL_TIMEOUT=abc"; do
+        local val_err
+        # shellcheck disable=SC2016
+        if val_err=$(bash -c '
+            source "$1"
+            export "$2"
+            validate_config_values
+        ' _ "$box/scripts/common.sh" "$bad_cfg" 2>&1); then
+            fail "validate_config_values $bad_cfg" "expected validation failure"
+            return
+        fi
+        if [[ "$val_err" != *"SCAN_STALL_TIMEOUT"* ]]; then
+            fail "validate_config_values $bad_cfg error text" "got: $val_err"
+            return
+        fi
+    done
+    pass "SCAN_STALL_TIMEOUT defaults to 360, honors override, and validates as positive integer"
+}
+
 echo "Running exitmap-dns-health-deploy maintenance & upload tests..."
 test_do_uploads_single_local_backup
 test_parallel_flock_dedup
 test_failure_cleanup_and_rclone_filters
 test_prune_backups
 test_log_maintenance_and_tor_cleanup
+test_bootstrap_and_failure_hardening
 
 echo ""
 echo "Summary: $TESTS_PASSED passed, $TESTS_FAILED failed"

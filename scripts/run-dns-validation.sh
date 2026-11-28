@@ -141,7 +141,8 @@ TOR_PROGRESS_CHECK_INTERVAL="${TOR_PROGRESS_CHECK_INTERVAL:-10}"
 # Timing constants
 INSTANCE_STAGGER_DELAY=5
 RETRY_WAIT_SECONDS=10
-SCAN_STALL_TIMEOUT=120
+# Outer stall timeout; kept above exitmap's 300s IDLE_TIMEOUT so exitmap runs teardown() cleanly
+SCAN_STALL_TIMEOUT="${SCAN_STALL_TIMEOUT:-360}"
 
 # Persistent cache for Tor consensus/descriptors (survives exitmap cleanup)
 TOR_CACHE_DIR="$TMP_DIR/tor_cache"
@@ -371,10 +372,26 @@ restore_tor_cache() {
 # Helper: Prepare tor directory (cleanup + create + restore cache)
 prepare_tor_dir() {
     local tor_dir=$1
+    local parent_dir
+    parent_dir="$(dirname "$tor_dir")"
     cleanup_instance "$tor_dir"
+    mkdir -p "$parent_dir"
+    if [[ ! -k "$parent_dir" ]]; then
+        chmod 700 "$parent_dir" 2>/dev/null || true
+    fi
     mkdir -p "$tor_dir"
     chmod 700 "$tor_dir"
     restore_tor_cache "$tor_dir"
+}
+
+# Check whether a background PID is still running (returns false for dead or zombie PIDs)
+is_pid_running() {
+    local pid=$1
+    [[ -n "$pid" ]] || return 1
+    kill -0 "$pid" 2>/dev/null || return 1
+    local state
+    state=$(ps -o stat= -p "$pid" 2>/dev/null | tr -d '[:space:]') || return 1
+    [[ -n "$state" && "${state:0:1}" != "Z" ]]
 }
 
 # Wait for bootstrap completion
@@ -382,6 +399,7 @@ wait_for_bootstrap() {
     local log_file=$1
     local instance_name=$2
     local tor_dir="${3:-}"  # Optional tor_dir for cache saving
+    local proc_pid="${4:-}"
     local start_time=$(date +%s)
     
     while true; do
@@ -404,6 +422,18 @@ wait_for_bootstrap() {
         # Check for bootstrap failure
         if [[ "$log_status" == *"Couldn't launch Tor"* ]]; then
             log "$instance_name: Bootstrap failed"
+            return 1
+        fi
+
+        # Fail fast if exitmap exited before completing bootstrap (re-check log once to avoid race)
+        if [[ -n "$proc_pid" ]] && ! is_pid_running "$proc_pid"; then
+            [[ -f "$log_file" ]] && log_status=$(grep -E '(Successfully started Tor|Couldn.t launch Tor)' "$log_file" 2>/dev/null | tail -5)
+            if [[ "$log_status" == *"Successfully started Tor"* ]]; then
+                log "$instance_name: Bootstrap complete (${elapsed}s)"
+                [[ -n "$tor_dir" ]] && save_tor_cache "$tor_dir"
+                return 0
+            fi
+            log "$instance_name: Process exited before bootstrap completed (${elapsed}s)"
             return 1
         fi
         
@@ -544,7 +574,7 @@ run_instance() {
         register_pid "$pid"
         
         # Wait for bootstrap
-        if wait_for_bootstrap "$log_file" "$instance_name" "$tor_dir"; then
+        if wait_for_bootstrap "$log_file" "$instance_name" "$tor_dir" "$pid"; then
             # Bootstrap succeeded, wait for scan
             wait_for_scan "$log_file" "$analysis_dir" "$instance_name"
             # Kill the process tree after scan completes or stalls (it may still be running)
@@ -836,9 +866,11 @@ run_single() {
     log "=== Single Instance Mode ==="
     
     if run_instance "Instance" "$tor_dir" "$analysis_dir" "$log_file"; then
-        aggregate_results "$OUTPUT_DIR" "$analysis_dir"
-        do_uploads
-        return 0
+        if aggregate_results "$OUTPUT_DIR" "$analysis_dir"; then
+            do_uploads
+            return 0
+        fi
+        return 1
     else
         return 1
     fi
@@ -1083,15 +1115,16 @@ run_cross_validate_waves() {
     [[ $waves_failed -gt 0 ]] && log "Waves failed: $waves_failed"
     
     # Aggregate all results with cross-validation
-    if [[ ${#ALL_WAVE_ANALYSIS_DIRS[@]} -gt 0 ]]; then
-        aggregate_results "$OUTPUT_DIR" --cross-validate --wave-stats "$WAVE_STATS_FILE" "${ALL_WAVE_ANALYSIS_DIRS[@]}"
-        do_uploads
+    if [[ $waves_succeeded -gt 0 && ${#ALL_WAVE_ANALYSIS_DIRS[@]} -gt 0 ]]; then
+        if aggregate_results "$OUTPUT_DIR" --cross-validate --wave-stats "$WAVE_STATS_FILE" "${ALL_WAVE_ANALYSIS_DIRS[@]}"; then
+            do_uploads
+            return 0
+        fi
+        return 1
     else
         log "No results to aggregate"
         return 1
     fi
-    
-    [[ $waves_succeeded -gt 0 ]]
 }
 
 # Mode: Cross-validation (N instances scan ALL relays)
@@ -1111,10 +1144,11 @@ run_cross_validate() {
     local any_success=false
     wait_parallel_instances "CV-" && any_success=true
     
-    aggregate_results "$OUTPUT_DIR" --cross-validate "${INSTANCE_ANALYSIS_DIRS[@]}"
-    do_uploads
-    
-    $any_success
+    if $any_success && aggregate_results "$OUTPUT_DIR" --cross-validate "${INSTANCE_ANALYSIS_DIRS[@]}"; then
+        do_uploads
+        return 0
+    fi
+    return 1
 }
 
 # Mode: Split (divide relays among N instances)
@@ -1193,10 +1227,11 @@ except Exception as e:
     # Clean up split files
     rm -f ${FPS_BASE}.* 2>/dev/null || true
     
-    aggregate_results "$OUTPUT_DIR" "${INSTANCE_ANALYSIS_DIRS[@]}"
-    do_uploads
-    
-    $any_success
+    if $any_success && aggregate_results "$OUTPUT_DIR" "${INSTANCE_ANALYSIS_DIRS[@]}"; then
+        do_uploads
+        return 0
+    fi
+    return 1
 }
 
 get_file_size_bytes() {
@@ -1281,6 +1316,9 @@ maintain_logs() {
 # Main entry point
 main() {
     mkdir -p "$OUTPUT_DIR" "$LOG_DIR" "$TMP_DIR"
+    if [[ ! -k "$TMP_DIR" ]]; then
+        chmod 700 "$TMP_DIR"
+    fi
     
     acquire_lock
     # Trap EXIT and common signals to ensure cleanup on any termination
@@ -1308,6 +1346,7 @@ main() {
     log "TOR_BOOTSTRAP_TIMEOUT: ${TOR_BOOTSTRAP_TIMEOUT}s"
     log "TOR_MAX_BOOTSTRAP_RETRIES: $TOR_MAX_BOOTSTRAP_RETRIES"
     log "TOR_PROGRESS_CHECK_INTERVAL: ${TOR_PROGRESS_CHECK_INTERVAL}s"
+    log "SCAN_STALL_TIMEOUT: ${SCAN_STALL_TIMEOUT}s"
     if [[ "$MODE" != "single" ]] && [[ "${MAX_PENDING_CIRCUITS:-128}" -lt 128 ]]; then
         log "MAX_PENDING_CIRCUITS: ${MAX_PENDING_CIRCUITS} (auto-scaled for $INSTANCE_COUNT instances)"
     else
