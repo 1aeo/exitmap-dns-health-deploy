@@ -11,6 +11,9 @@ import os
 import sys
 import tempfile
 import unittest
+from contextlib import redirect_stdout
+from io import StringIO
+from unittest.mock import patch
 
 # Add scripts directory to path
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', 'scripts'))
@@ -19,6 +22,8 @@ from aggregate_results import (
     CROSS_VALIDATION_RESULT_PRIORITY,
     cross_validate_results,
     aggregate_results,
+    print_summary,
+    main,
     _get_instance_name,
 )
 
@@ -62,22 +67,16 @@ class TestInstanceNameExtraction(unittest.TestCase):
 class TestCrossValidationPriority(unittest.TestCase):
     """Test cross-validation result priority ordering."""
     
-    def test_success_highest_priority(self):
-        """Success should have the highest priority (lowest number)."""
-        self.assertEqual(CROSS_VALIDATION_RESULT_PRIORITY["success"], 0)
+    def test_wrong_ip_outranks_success_and_dns_fail(self):
+        """One wrong IP outranks success, which still outranks dns_fail."""
+        p = CROSS_VALIDATION_RESULT_PRIORITY
+        self.assertEqual((p["wrong_ip"], p["success"], p["dns_fail"]), (0, 1, 2))
     
     def test_dns_fail_beats_timeout(self):
         """dns_fail (priority 2) should beat timeout (priority 6)."""
         self.assertLess(
             CROSS_VALIDATION_RESULT_PRIORITY["dns_fail"],
             CROSS_VALIDATION_RESULT_PRIORITY["timeout"]
-        )
-    
-    def test_wrong_ip_beats_dns_fail(self):
-        """wrong_ip (priority 1) should beat dns_fail (priority 2)."""
-        self.assertLess(
-            CROSS_VALIDATION_RESULT_PRIORITY["wrong_ip"],
-            CROSS_VALIDATION_RESULT_PRIORITY["dns_fail"]
         )
     
     def test_all_priorities_unique(self):
@@ -139,20 +138,20 @@ class TestWaveStatsIntegration(unittest.TestCase):
         self.assertEqual(len(waves_metadata["completed"]), 2)
 
 
-class TestCrossValidationMerge(unittest.TestCase):
-    """Test cross-validation result merging logic."""
-    
+class _TempDirCase(unittest.TestCase):
     def setUp(self):
-        """Create temporary directories with test results."""
         self.temp_dirs = []
-        
+
     def tearDown(self):
-        """Clean up temporary directories."""
         import shutil
         for d in self.temp_dirs:
             if os.path.exists(d):
                 shutil.rmtree(d)
-    
+
+
+class TestCrossValidationMerge(_TempDirCase):
+    """Test cross-validation result merging logic."""
+
     def _create_result_dir(self, name, results):
         """Create a temporary directory with result JSON files."""
         d = tempfile.mkdtemp(prefix=f"test_{name}_")
@@ -245,6 +244,185 @@ class TestAggregateResults(unittest.TestCase):
         self.assertEqual(report["metadata"]["scan"]["type"], "cross_validate")
         self.assertEqual(report["metadata"]["scan"]["instances"], 4)
         self.assertEqual(len(report["metadata"]["scan"]["instance_names"]), 4)
+
+
+def _ok(ms=10):
+    return {"status": "success", "resolved_ip": "64.65.4.1", "expected_ip": "64.65.4.1", "timing": {"total_ms": ms}}
+
+
+def _wrong(ip, ms=20):
+    return {
+        "status": "wrong_ip",
+        "resolved_ip": ip,
+        "expected_ip": "64.65.4.1",
+        "error": "DNS Error: Expected 64.65.4.1, got %s" % ip,
+        "timing": {"total_ms": ms},
+    }
+
+
+class TestWrongIpCrossValidation(_TempDirCase):
+    """A relay passes only when every returned probe has no wrong IP."""
+
+    def _merge(self, per, fp="ABC123"):
+        parent = tempfile.mkdtemp(prefix="cv_wrong_ip_")
+        self.temp_dirs.append(parent)
+        dirs = []
+        for name, detail in per.items():
+            d = os.path.join(parent, "analysis_2026-11-03_00-05-01_%s" % name)
+            os.makedirs(d)
+            dirs.append(d)
+            with open(os.path.join(d, "dnshealth_%s.json" % fp), "w") as f:
+                json.dump({"exit_fingerprint": fp, **detail}, f)
+        results, stats = cross_validate_results(dirs)
+        return results[0], stats
+
+    def test_one_wrong_ip_fails_the_relay_and_keeps_its_timing(self):
+        buf = StringIO()
+        with redirect_stdout(buf):
+            row, stats = self._merge({
+                "cv1_w1": _wrong("23.202.88.27", 21911),
+                "cv2_w1": _ok(1000),
+                "cv3_w1": _ok(3000),
+                "cv4_w1": _ok(5000),
+            })
+        self.assertEqual(row["resolved_ip"], "23.202.88.27")
+        self.assertEqual(row["timing"], {"total_ms": 21911})
+        self.assertEqual(row["cv"]["result_source"], "cv1_w1")
+        self.assertEqual(row["cv"]["instances_total"], 4)
+        self.assertFalse(row["cv"]["improved"])
+        self.assertNotIn("recovered_from", row["cv"])
+        self.assertEqual((stats["improved"], stats["recovered_from_error"], stats["wrong_ip_partial"]), (0, 0, 1))
+        self.assertIn("Wrong IP partial: 1", buf.getvalue())
+
+    def test_three_probes_still_require_every_probe_clean(self):
+        row, stats = self._merge({
+            "cv1_w1": _ok(),
+            "cv2_w1": _wrong("23.32.38.139"),
+            "cv3_w1": _ok(30),
+        })
+        self.assertEqual(row["status"], "wrong_ip")
+        self.assertEqual(row["cv"]["instances_total"], 3)
+        self.assertEqual(row["cv"]["result_source"], "cv2_w1")
+        self.assertEqual(stats["wrong_ip_partial"], 1)
+
+    def test_nat64_form_of_the_expected_address_is_still_wrong(self):
+        row, _stats = self._merge({
+            "cv1_w1": _ok(),
+            "cv2_w1": _wrong("64:ff9b::4041:401"),
+            "cv3_w1": _ok(30),
+        })
+        self.assertEqual(row["status"], "wrong_ip")
+        self.assertEqual(row["resolved_ip"], "64:ff9b::4041:401")
+
+    def test_first_wrong_ip_in_source_order_is_published(self):
+        row, _stats = self._merge({
+            "cv1_w1": _ok(),
+            "cv2_w1": _wrong("23.202.88.27", 11),
+            "cv3_w1": _wrong("2.18.188.209", 22),
+        })
+        self.assertEqual(row["resolved_ip"], "23.202.88.27")
+        self.assertEqual(row["cv"]["result_source"], "cv2_w1")
+        self.assertEqual(row["cv"]["per_instance"]["cv3_w1"]["resolved_ip"], "2.18.188.209")
+
+    def test_all_success_is_not_partial(self):
+        row, stats = self._merge({name: _ok(1000) for name in ("cv1_w1", "cv2_w1", "cv3_w1", "cv4_w1")})
+        self.assertEqual(row["status"], "success")
+        self.assertFalse(row["cv"]["improved"])
+        self.assertEqual(stats["wrong_ip_partial"], 0)
+        self.assertEqual(row["timing"]["total_ms"], 1000)
+
+    def test_dns_fail_still_recovered_by_success(self):
+        row, stats = self._merge({
+            "cv1_w1": {"status": "dns_fail", "error": "NXDOMAIN"},
+            "cv2_w1": _ok(800),
+        })
+        self.assertEqual(row["status"], "success")
+        self.assertEqual(row["cv"]["recovered_from"], ["dns_fail"])
+        self.assertEqual((stats["recovered_from_dns_fail"], stats["wrong_ip_partial"]), (1, 0))
+
+    def test_transient_failures_still_publish_success(self):
+        cases = (
+            ("timeout", "recovered_from_timeout", "recovered_from_error"),
+            ("hard_timeout", "recovered_from_timeout", "recovered_from_error"),
+            ("socks_error", "recovered_from_error", "recovered_from_timeout"),
+        )
+        for status, counted, other in cases:
+            with self.subTest(status=status):
+                row, stats = self._merge({
+                    "cv1_w1": {"status": status, "error": status},
+                    "cv2_w1": _ok(500),
+                })
+                self.assertEqual(row["status"], "success")
+                self.assertEqual((stats[counted], stats[other], stats["wrong_ip_partial"]), (1, 0, 0))
+
+    def test_wrong_ip_with_dns_fail_is_not_recovered(self):
+        row, stats = self._merge({
+            "cv1_w1": _wrong("1.2.3.4", 42),
+            "cv2_w1": {"status": "dns_fail", "error": "NXDOMAIN"},
+        })
+        self.assertEqual(row["status"], "wrong_ip")
+        self.assertEqual(row["timing"], {"total_ms": 42})
+        self.assertFalse(row["cv"]["improved"])
+        self.assertEqual(
+            (stats["recovered_from_dns_fail"], stats["recovered_from_error"], stats["wrong_ip_partial"]),
+            (0, 0, 1),
+        )
+
+    def test_unanimous_wrong_ip_is_not_partial(self):
+        row, stats = self._merge({
+            "cv1_w1": _wrong("23.32.38.139"),
+            "cv2_w1": _wrong("2.18.188.209"),
+        })
+        self.assertEqual(row["resolved_ip"], "23.32.38.139")
+        self.assertEqual(stats["wrong_ip_partial"], 0)
+
+    def test_main_writes_wrong_ip_partial(self):
+        row, _stats = self._merge({"cv1_w1": _wrong("9.9.9.9", 10), "cv2_w1": _ok(20)})
+        self.assertEqual(row["status"], "wrong_ip")
+        out = os.path.join(self.temp_dirs[-1], "report.json")
+        parent = self.temp_dirs[-1]
+        dirs = [os.path.join(parent, name) for name in sorted(os.listdir(parent)) if os.path.isdir(os.path.join(parent, name))]
+        argv = [
+            "aggregate_results.py", "--input", parent, "--output", out,
+            "--cross-validate", "--scan-type", "cross_validate", "--scan-instances", "2", "--quiet",
+        ]
+        argv += [arg for d in dirs for arg in ("--source", d)]
+        with patch("sys.argv", argv):
+            self.assertEqual(main(), 0)
+        with open(out) as f:
+            report = json.load(f)
+        cv = report["metadata"]["cross_validation"]
+        self.assertEqual((cv["wrong_ip_partial"], cv["recovered_from_error"]), (1, 0))
+        self.assertEqual((report["metadata"]["dns_wrong_ip"], report["metadata"]["dns_success"]), (1, 0))
+        buf = StringIO()
+        with redirect_stdout(buf):
+            print_summary(report)
+        text = buf.getvalue()
+        self.assertIn("Wrong IP:          1  (1 partial)", text)
+        self.assertNotIn("Wrong IP partial:", text)
+
+    def test_print_summary_omits_missing_wrong_ip_partial(self):
+        report = aggregate_results([{"exit_fingerprint": "ABC123", "status": "success"}])
+        report["metadata"]["scan"] = {"type": "cross_validate", "instances": 2, "instance_names": ["cv1", "cv2"]}
+        report["metadata"]["cross_validation"] = {
+            "relays_improved": 0,
+            "recovered_from_timeout": 0,
+            "recovered_from_dns_fail": 0,
+            "recovered_from_error": 0,
+            "consistency": {"all_success": 1, "all_failed": 0, "mixed": 0},
+        }
+        buf = StringIO()
+        with redirect_stdout(buf):
+            print_summary(report)
+        self.assertNotIn("partial", buf.getvalue())
+
+    def test_previous_success_becomes_one_consecutive_failure(self):
+        results = [self._merge({"cv1_w1": _wrong("9.9.9.9", 10), "cv2_w1": _ok(20)})[0]]
+        prev = os.path.join(self.temp_dirs[-1], "previous.json")
+        with open(prev, "w") as f:
+            json.dump({"results": [{"exit_fingerprint": "ABC123", "status": "success", "consecutive_failures": 0}]}, f)
+        report = aggregate_results(results, previous_report=prev)
+        self.assertEqual(report["results"][0]["consecutive_failures"], 1)
 
 
 if __name__ == "__main__":

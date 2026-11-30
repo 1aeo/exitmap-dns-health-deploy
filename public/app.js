@@ -113,8 +113,11 @@ async function loadStats() {
         // DNS Validation Type (wildcard, etc.)
         configItems.push(`<span class="detail-label">DNS Type:</span> <span class="detail-value">${meta.mode || 'wildcard'}</span>`);
         
-        if (scanType === 'cross_validate' && cv.relays_improved) {
-            configItems.push(`<span class="detail-label">Relays Recovered:</span> <span class="detail-value">${cv.relays_improved.toLocaleString()}</span>`);
+        if (scanType === 'cross_validate') {
+            [['Relays Recovered', cv.relays_improved], ['Wrong IP Partial', cv.wrong_ip_partial]]
+                .forEach(([label, value]) => {
+                    if (value) configItems.push(`<span class="detail-label">${label}:</span> <span class="detail-value">${Number(value).toLocaleString()}</span>`);
+                });
         }
         
         html += `
@@ -384,6 +387,25 @@ function bindPageButtons(container, callback) {
     });
 }
 
+// Every wrong address and the probe that saw it. Uses the row's expected
+// address, then any probe's, then the stored error.
+function wrongIpFailureText(f) {
+    const cv = f.cv || {};
+    let expected = f.expected_ip || '';
+    const observed = [];
+    for (const [name, inst] of Object.entries(cv.per_instance || {})) {
+        if (!inst) continue;
+        if (!expected && inst.expected_ip) expected = inst.expected_ip;
+        if (inst.status === 'wrong_ip') observed.push(inst.resolved_ip ? `${inst.resolved_ip} (${name})` : name);
+    }
+    if (!observed.length && f.resolved_ip) observed.push(String(f.resolved_ip));
+    if (!expected) return f.error || (observed.length ? `Wrong address ${observed.join(', ')}` : '');
+    const ok = Number(cv.instances_success) || 0;
+    const total = Number(cv.instances_total) || 0;
+    const suffix = ok > 0 && total > 0 ? `; ${ok}/${total} probes succeeded` : '';
+    return `Expected ${expected}; got ${observed.join(', ') || 'unknown'}${suffix}`;
+}
+
 // Display a page of the failures table
 function displayFailuresPage(page) {
     const container = document.getElementById('failures-table-container');
@@ -397,12 +419,16 @@ function displayFailuresPage(page) {
         <table class="failures-table">
             <thead><tr><th>Nickname</th><th>Fingerprint</th><th>Status</th><th>Error</th></tr></thead>
             <tbody>${allFailures.slice(start, start + failuresPerPage).map(f => {
-                const err = f.error || '';
+                const err = f.status === 'wrong_ip' ? wrongIpFailureText(f) : (f.error || '');
+                const shown = f.status === 'wrong_ip' || err.length <= 120
+                    ? err
+                    : err.slice(0, 120) + '...';
+                const title = escapeHtml(err).replace(/"/g, '&quot;');
                 return `<tr>
                     <td><strong>${escapeHtml(f.exit_nickname || 'Unknown')}</strong></td>
                     <td class="fingerprint"><a href="${getTorMetricsUrl(f.exit_fingerprint)}" target="_blank" rel="noopener">${f.exit_fingerprint || ''}</a></td>
                     <td><span class="status-badge ${f.status || 'error'}">${f.status || 'error'}</span></td>
-                    <td style="color: var(--aeo-text-muted); font-size: 0.8rem;" title="${escapeHtml(err)}">${escapeHtml(err.slice(0, 120))}${err.length > 120 ? '...' : ''}</td>
+                    <td style="color: var(--aeo-text-muted); font-size: 0.8rem;" title="${title}">${escapeHtml(shown)}</td>
                 </tr>`;
             }).join('')}</tbody>
         </table>

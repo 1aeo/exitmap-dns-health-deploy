@@ -18,12 +18,13 @@ from collections import Counter
 
 
 # Cross-validation: when multiple instances test the same relay,
-# pick the result with the lowest priority number as the "best" result.
-# This doesn't drop other results - it just selects which one to use as primary.
+# pick the result with the lowest priority number as the published result.
+# Other probes stay in cv.per_instance.
+# A relay passes only when every probe that returned has no wrong IP.
 CROSS_VALIDATION_RESULT_PRIORITY = {
-    "success": 0,                      # Best - always prefer success
-    "wrong_ip": 1,                     # Definitive DNS failure
-    "dns_fail": 2,                     # Definitive DNS failure
+    "wrong_ip": 0,                     # This probe's address was not the expected one
+    "success": 1,                      # This probe returned the expected address
+    "dns_fail": 2,                     # Definitive DNS failure, recovered by success
     "socks_error": 3,                  # May be transient
     "socks_general_failure": 3,
     "socks_ruleset_blocked": 3,
@@ -42,6 +43,14 @@ CROSS_VALIDATION_RESULT_PRIORITY = {
     "tor_connection_refused": 7,
     "unknown": 8,                      # Unknown status
     "relay_unreachable": 9,            # Circuit failure - not a DNS test result
+}
+
+# Transient misses recovered when the published row is success.
+# wrong_ip is absent: a wrong address is not recovered.
+_RECOVERED_FROM = {
+    "timeout": "recovered_from_timeout",
+    "hard_timeout": "recovered_from_timeout",
+    "dns_fail": "recovered_from_dns_fail",
 }
 
 # Roll every non-unreachable probe status into the existing 9 metadata.dns_*
@@ -279,10 +288,11 @@ def load_all_source_results(source_dirs):
 def cross_validate_results(source_dirs):
     """
     Cross-validate results from multiple sources with full per-instance details.
-    
-    For each relay, keep the BEST result (success beats timeout, etc.)
-    This allows transient failures in one instance to be recovered by success in another.
-    Each relay gets a 'cv' field with per-instance breakdown.
+
+    A relay passes only when every probe that returned a result has no wrong IP.
+    One wrong_ip is published, and several wrong_ip probes tie in source order.
+    A timeout, DNS failure, or other transient miss is discarded when another
+    probe succeeds. Each relay gets a 'cv' field with the per-instance breakdown.
     """
     all_results, instance_names = load_all_source_results(source_dirs)
     
@@ -294,75 +304,62 @@ def cross_validate_results(source_dirs):
         "recovered_from_timeout": 0,
         "recovered_from_dns_fail": 0,
         "recovered_from_error": 0,
+        "wrong_ip_partial": 0,
         "consistency": {"all_success": 0, "all_failed": 0, "mixed": 0},
         "per_instance_stats": {name: Counter() for name in instance_names},
     }
     
-    for fp, instance_results in all_results.items():
-        if not instance_results:
+    for _fp, probes in all_results.items():
+        if not probes:
             continue
-        
-        # Build per-instance details and track stats
+
+        # One pass. The first probe with the lowest priority number is published,
+        # which keeps source order when several probes tie (including wrong_ip).
         per_instance = {}
-        for inst_name, result in instance_results.items():
+        recoverable = []
+        success_ms = []
+        success_count = wrong_count = 0
+        best = None
+        for inst_name, result in probes.items():
             status = result.get("status", "unknown")
             cv_stats["per_instance_stats"][inst_name][status] += 1
             per_instance[inst_name] = _extract_instance_detail(result)
-        
-        # Find best result (sort by cross-validation result priority)
-        sorted_results = sorted(
-            instance_results.items(),
-            key=lambda x: CROSS_VALIDATION_RESULT_PRIORITY.get(x[1].get("status", "unknown"), 99)
-        )
-        best_inst, best_result = sorted_results[0]
-        
-        # Calculate consistency stats
-        statuses = [r.get("status") for r in instance_results.values()]
-        success_count = statuses.count("success")
-        
-        if success_count == len(statuses):
-            cv_stats["consistency"]["all_success"] += 1
-        elif success_count == 0:
-            cv_stats["consistency"]["all_failed"] += 1
-        else:
-            cv_stats["consistency"]["mixed"] += 1
-        
-        # Calculate average timing across successful instances
-        successful_timings = [
-            r.get("timing") for r in instance_results.values()
-            if r.get("status") == "success" and r.get("timing")
-        ]
-        if successful_timings:
-            # Average total timing
-            total_values = [t.get("total_ms") for t in successful_timings if t.get("total_ms") is not None]
-            avg_timing = {"total_ms": round(sum(total_values) / len(total_values)) if total_values else None}
-            best_result["timing"] = avg_timing
-        
-        # Build CV details for this relay
+            priority = CROSS_VALIDATION_RESULT_PRIORITY.get(status, 99)
+            if best is None or priority < best[0]:
+                best = (priority, inst_name, result)
+            total_ms = (result.get("timing") or {}).get("total_ms")
+            if status == "success":
+                success_count += 1
+                if total_ms is not None:
+                    success_ms.append(total_ms)
+            elif status == "wrong_ip":
+                wrong_count += 1
+            else:
+                recoverable.append(status)
+
+        _priority, best_inst, best_result = best
+        n = len(probes)
+        published = best_result.get("status")
+        if published == "success" and success_ms:
+            best_result["timing"] = {"total_ms": round(sum(success_ms) / len(success_ms))}
+
+        consistency = "all_success" if success_count == n else "mixed" if success_count else "all_failed"
+        cv_stats["consistency"][consistency] += 1
+        improved = published == "success" and bool(recoverable)
         cv_detail = {
             "result_source": best_inst,
             "instances_success": success_count,
-            "instances_total": len(instance_results),
-            "improved": success_count > 0 and success_count < len(statuses),
+            "instances_total": n,
+            "improved": improved,
             "per_instance": per_instance,
         }
-        
-        # Track improvements and what we recovered from
-        if cv_detail["improved"]:
+        if improved:
             cv_stats["improved"] += 1
-            recovered_from = []
-            for s in statuses:
-                if s != "success":
-                    recovered_from.append(s)
-                    if s in ("timeout", "hard_timeout"):
-                        cv_stats["recovered_from_timeout"] += 1
-                    elif s == "dns_fail":
-                        cv_stats["recovered_from_dns_fail"] += 1
-                    else:
-                        cv_stats["recovered_from_error"] += 1
-            cv_detail["recovered_from"] = recovered_from
-        
-        # Add CV details to best result
+            cv_detail["recovered_from"] = recoverable
+            for status in recoverable:
+                cv_stats[_RECOVERED_FROM.get(status, "recovered_from_error")] += 1
+        if 0 < wrong_count < n:
+            cv_stats["wrong_ip_partial"] += 1
         best_result["cv"] = cv_detail
         merged.append(best_result)
     
@@ -371,6 +368,7 @@ def cross_validate_results(source_dirs):
     print(f"  - Recovered from timeout: {cv_stats['recovered_from_timeout']}")
     print(f"  - Recovered from DNS fail: {cv_stats['recovered_from_dns_fail']}")
     print(f"  - Recovered from other errors: {cv_stats['recovered_from_error']}")
+    print(f"  - Wrong IP partial: {cv_stats['wrong_ip_partial']}")
     print(f"Consistency: {cv_stats['consistency']['all_success']} all-success, "
           f"{cv_stats['consistency']['all_failed']} all-failed, "
           f"{cv_stats['consistency']['mixed']} mixed")
@@ -655,7 +653,11 @@ def print_summary(report):
     print("DNS TEST RESULTS (of %d tested relays):" % tested)
     print("  Success:       %5d  (%.2f%%)" % (m.get("dns_success", 0), m.get("dns_success_rate_percent", 0)))
     print("  DNS Fail:      %5d" % m.get("dns_fail", 0))
-    print("  Wrong IP:      %5d" % m.get("dns_wrong_ip", 0))
+    cv = m.get("cross_validation") or {}
+    wrong_ip_line = "  Wrong IP:      %5d" % m.get("dns_wrong_ip", 0)
+    if cv.get("wrong_ip_partial"):
+        wrong_ip_line += "  (%d partial)" % cv["wrong_ip_partial"]
+    print(wrong_ip_line)
     print("  Timeout:       %5d" % m.get("dns_timeout", 0))
     print("  SOCKS Error:   %5d" % m.get("dns_socks_error", 0))
     print("  Network Error: %5d" % m.get("dns_network_error", 0))
@@ -672,13 +674,11 @@ def print_summary(report):
                 print("  %-30s %5d" % (circuit_type + ":", count))
     print()
     
-    # Cross-validation details
-    cv = m.get("cross_validation", {})
-    scan_type = m.get("scan", {}).get("type", "single")
+    # Cross-validation details. The partial count is on the Wrong IP line above.
+    scan_type = scan.get("type", "single")
     if scan_type == "cross_validate" and cv:
-        scan_info = m.get("scan", {})
-        print("CROSS-VALIDATION (%d instances):" % scan_info.get("instances", 0))
-        print("  Instances: %s" % ", ".join(scan_info.get("instance_names", [])))
+        print("CROSS-VALIDATION (%d instances):" % scan.get("instances", 0))
+        print("  Instances: %s" % ", ".join(scan.get("instance_names", [])))
         cons = cv.get("consistency", {})
         print("  Consistency: %d all-success, %d all-failed, %d mixed" % (
             cons.get("all_success", 0), cons.get("all_failed", 0), cons.get("mixed", 0)))
@@ -686,7 +686,7 @@ def print_summary(report):
         print("    - Recovered from timeout: %d" % cv.get("recovered_from_timeout", 0))
         print("    - Recovered from DNS fail: %d" % cv.get("recovered_from_dns_fail", 0))
         print("    - Recovered from other: %d" % cv.get("recovered_from_error", 0))
-        
+
         # Per-instance stats
         per_inst = cv.get("per_instance_stats", {})
         if per_inst:
@@ -729,7 +729,7 @@ def main():
     parser.add_argument("--previous", "-p", help="Previous report for tracking")
     parser.add_argument("--quiet", "-q", action="store_true", help="Suppress summary")
     parser.add_argument("--cross-validate", "-c", action="store_true",
-                        help="Enable cross-validation mode (best result wins)")
+                        help="Enable cross-validation mode (a relay passes only when no probe returned a wrong IP)")
     parser.add_argument("--source", "-s", action="append", dest="sources",
                         help="Source directory for cross-validation (can repeat)")
     parser.add_argument("--scan-type", default="single",
@@ -809,6 +809,7 @@ def main():
             "recovered_from_timeout": cv_stats.get("recovered_from_timeout", 0),
             "recovered_from_dns_fail": cv_stats.get("recovered_from_dns_fail", 0),
             "recovered_from_error": cv_stats.get("recovered_from_error", 0),
+            "wrong_ip_partial": cv_stats.get("wrong_ip_partial", 0),
             "consistency": cv_stats.get("consistency", {}),
             "per_instance_stats": {
                 name: dict(counts) 
