@@ -209,7 +209,12 @@ try:
         print(f\"DNS Success: {m.get('dns_success', 0)} ({dns_rate}%)\")
         print(f\"DNS Fail: {m.get('dns_fail', 0)}\")
         print(f\"DNS Timeout: {m.get('dns_timeout', 0)}\")
-        print(f\"DNS Wrong IP: {m.get('dns_wrong_ip', 0)}\")
+        wrong = m.get('dns_wrong_ip', 0)
+        partial = m.get('cross_validation', {}).get('wrong_ip_partial') or 0
+        if partial:
+            print(f\"DNS Wrong IP: {wrong} ({partial} partial)\")
+        else:
+            print(f\"DNS Wrong IP: {wrong}\")
         print(f\"DNS SOCKS Error: {m.get('dns_socks_error', 0)}\")
         print(f\"DNS Network Error: {m.get('dns_network_error', 0)}\")
         # Scan mode info
@@ -1131,7 +1136,7 @@ run_cross_validate_waves() {
 run_cross_validate() {
     local n=$INSTANCE_COUNT
     log "=== Cross-Validation Mode ($n instances) ==="
-    log "Each instance scans ALL relays. Relay passes if ANY instance succeeds."
+    log "Each instance scans ALL relays. A relay passes only when no probe returned a wrong IP."
     
     # Use wave-based mode if WAVE_BATCH_SIZE > 0
     if [[ "${WAVE_BATCH_SIZE:-0}" -gt 0 ]]; then
