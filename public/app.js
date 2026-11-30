@@ -113,11 +113,11 @@ async function loadStats() {
         // DNS Validation Type (wildcard, etc.)
         configItems.push(`<span class="detail-label">DNS Type:</span> <span class="detail-value">${meta.mode || 'wildcard'}</span>`);
         
-        if (scanType === 'cross_validate' && cv.relays_improved) {
-            configItems.push(`<span class="detail-label">Relays Recovered:</span> <span class="detail-value">${cv.relays_improved.toLocaleString()}</span>`);
-        }
-        if (cv.wrong_ip_partial) {
-            configItems.push(`<span class="detail-label">Wrong IP Partial:</span> <span class="detail-value">${Number(cv.wrong_ip_partial).toLocaleString()}</span>`);
+        if (scanType === 'cross_validate') {
+            [['Relays Recovered', cv.relays_improved], ['Wrong IP Partial', cv.wrong_ip_partial]]
+                .forEach(([label, value]) => {
+                    if (value) configItems.push(`<span class="detail-label">${label}:</span> <span class="detail-value">${Number(value).toLocaleString()}</span>`);
+                });
         }
         
         html += `
@@ -387,35 +387,23 @@ function bindPageButtons(container, callback) {
     });
 }
 
-// Text for a wrong_ip row: every observed wrong address and the probe that
-// saw it. Uses the row's expected address. Falls back to the stored error
-// when that address was not recorded.
+// Every wrong address and the probe that saw it. Uses the row's expected
+// address, then any probe's, then the stored error.
 function wrongIpFailureText(f) {
     const cv = f.cv || {};
-    const per = cv.per_instance || {};
     let expected = f.expected_ip || '';
     const observed = [];
-    Object.keys(per).forEach((name) => {
-        const inst = per[name] || {};
+    for (const [name, inst] of Object.entries(cv.per_instance || {})) {
+        if (!inst) continue;
         if (!expected && inst.expected_ip) expected = inst.expected_ip;
-        if (inst.status !== 'wrong_ip') return;
-        const ip = inst.resolved_ip ? String(inst.resolved_ip) : '';
-        observed.push(ip ? `${ip} (${name})` : name);
-    });
-    if (observed.length === 0 && f.resolved_ip) observed.push(String(f.resolved_ip));
-    if (!expected) return f.error || (observed.length ? `Wrong address ${observed.join(', ')}` : '');
-    let text = `Expected ${expected}; got ${observed.length ? observed.join(', ') : 'unknown'}`;
-    const succeeded = Number(cv.instances_success) || 0;
-    const total = Number(cv.instances_total) || 0;
-    if (succeeded > 0 && total > 0) {
-        text += `; ${succeeded}/${total} probes succeeded`;
+        if (inst.status === 'wrong_ip') observed.push(inst.resolved_ip ? `${inst.resolved_ip} (${name})` : name);
     }
-    return text;
-}
-
-function failureErrorText(f) {
-    if (f.status === 'wrong_ip') return wrongIpFailureText(f);
-    return f.error || '';
+    if (!observed.length && f.resolved_ip) observed.push(String(f.resolved_ip));
+    if (!expected) return f.error || (observed.length ? `Wrong address ${observed.join(', ')}` : '');
+    const ok = Number(cv.instances_success) || 0;
+    const total = Number(cv.instances_total) || 0;
+    const suffix = ok > 0 && total > 0 ? `; ${ok}/${total} probes succeeded` : '';
+    return `Expected ${expected}; got ${observed.join(', ') || 'unknown'}${suffix}`;
 }
 
 // Display a page of the failures table
@@ -431,7 +419,7 @@ function displayFailuresPage(page) {
         <table class="failures-table">
             <thead><tr><th>Nickname</th><th>Fingerprint</th><th>Status</th><th>Error</th></tr></thead>
             <tbody>${allFailures.slice(start, start + failuresPerPage).map(f => {
-                const err = failureErrorText(f);
+                const err = f.status === 'wrong_ip' ? wrongIpFailureText(f) : (f.error || '');
                 const shown = f.status === 'wrong_ip' || err.length <= 120
                     ? err
                     : err.slice(0, 120) + '...';

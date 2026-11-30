@@ -211,10 +211,7 @@ try:
         print(f\"DNS Timeout: {m.get('dns_timeout', 0)}\")
         wrong = m.get('dns_wrong_ip', 0)
         partial = m.get('cross_validation', {}).get('wrong_ip_partial') or 0
-        if partial:
-            print(f\"DNS Wrong IP: {wrong} ({partial} partial)\")
-        else:
-            print(f\"DNS Wrong IP: {wrong}\")
+        print(f\"DNS Wrong IP: {wrong}{f' ({partial} partial)' if partial else ''}\")
         print(f\"DNS SOCKS Error: {m.get('dns_socks_error', 0)}\")
         print(f\"DNS Network Error: {m.get('dns_network_error', 0)}\")
         # Scan mode info

@@ -192,48 +192,36 @@ test_wave_retry_bounds() {
 test_summary_wrong_ip_partial_on_wrong_ip_line() {
     # The short summary keeps the partial count on the DNS Wrong IP line,
     # which stays inside the head -8 console summary.
-    local tmp with zero absent present_out zero_out absent_out fn
+    local tmp fn
     tmp=$(mktemp -d)
-    with="$tmp/with.json"
-    zero="$tmp/zero.json"
-    absent="$tmp/absent.json"
-    python3 - "$with" "$zero" "$absent" << 'PY'
-import json, sys
-def write(path, cv):
+    python3 - "$tmp" << 'PY'
+import json, os, sys
+def write(name, cv):
     meta = {
-        "consensus_relays": 1,
-        "tested_relays": 1,
-        "unreachable_relays": 0,
-        "reachability_rate_percent": 100,
-        "dns_success": 0,
-        "dns_success_rate_percent": 0,
-        "dns_fail": 0,
-        "dns_timeout": 0,
-        "dns_wrong_ip": 1,
-        "dns_socks_error": 0,
-        "dns_network_error": 0,
+        "consensus_relays": 1, "tested_relays": 1, "unreachable_relays": 0,
+        "reachability_rate_percent": 100, "dns_success": 0, "dns_success_rate_percent": 0,
+        "dns_fail": 0, "dns_timeout": 0, "dns_wrong_ip": 1,
+        "dns_socks_error": 0, "dns_network_error": 0,
         "scan": {"type": "cross_validate", "instances": 4},
     }
     if cv is not None:
         meta["cross_validation"] = cv
-    json.dump({"metadata": meta}, open(path, "w"))
-write(sys.argv[1], {"wrong_ip_partial": 2})
-write(sys.argv[2], {"wrong_ip_partial": 0})
-write(sys.argv[3], None)
+    json.dump({"metadata": meta}, open(os.path.join(sys.argv[1], name), "w"))
+write("with.json", {"wrong_ip_partial": 2})
+write("zero.json", {"wrong_ip_partial": 0})
+write("absent.json", None)
 PY
     fn=$(sed -n '/^read_report_summary() {/,/^}/p' "$DEPLOY_DIR/scripts/run-dns-validation.sh")
-    present_out=$(bash -c "$fn"$'\n'"read_report_summary '$with'")
-    zero_out=$(bash -c "$fn"$'\n'"read_report_summary '$zero'")
-    absent_out=$(bash -c "$fn"$'\n'"read_report_summary '$absent'")
+    line() { bash -c "$fn"$'\n'"read_report_summary '$1'" | grep 'DNS Wrong IP:'; }
+    local present zero absent
+    present=$(line "$tmp/with.json")
+    zero=$(line "$tmp/zero.json")
+    absent=$(line "$tmp/absent.json")
     rm -rf "$tmp"
-    if grep -q "DNS Wrong IP: 1 (2 partial)" <<<"$present_out" \
-        && grep -q "DNS Wrong IP: 1" <<<"$zero_out" \
-        && ! grep -q "partial" <<<"$zero_out" \
-        && grep -q "DNS Wrong IP: 1" <<<"$absent_out" \
-        && ! grep -q "partial" <<<"$absent_out"; then
+    if [[ "$present" == "DNS Wrong IP: 1 (2 partial)" && "$zero" == "DNS Wrong IP: 1" && "$absent" == "DNS Wrong IP: 1" ]]; then
         pass "Short summary puts a non-zero wrong_ip_partial on the DNS Wrong IP line"
     else
-        fail "Short summary wrong_ip_partial" "partial only when non-zero" "present=[$present_out] zero=[$zero_out] absent=[$absent_out]"
+        fail "Short summary wrong_ip_partial" "partial only when non-zero" "present=[$present] zero=[$zero] absent=[$absent]"
     fi
 }
 
