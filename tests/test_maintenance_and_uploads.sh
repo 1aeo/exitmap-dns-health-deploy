@@ -1120,11 +1120,14 @@ test_run_instance_timeout_and_cleanup() {
             ' _ "$box/scripts/run-dns-validation.sh" "$box" "$mode" > "$box/logs/${mode}.out" 2>&1 || rc_fail=$?
         local recorded_tor_pid=""
         [[ -f "$tor_pid_record" ]] && read -r recorded_tor_pid < "$tor_pid_record" || true
-        if [[ $rc_fail -eq 0 || -d "$box/tmp/tor_${mode}" || -d "$box/tmp/an_${mode}" ]] || \
-           ! grep -qF "$expected_msg" "$box/logs/unified_${mode}.log" || \
-           [[ -n "$recorded_tor_pid" ]] && kill -0 "$recorded_tor_pid" 2>/dev/null; then
-            [[ -n "$recorded_tor_pid" ]] && kill -9 "$recorded_tor_pid" 2>/dev/null || true
-            fail "run_instance $mode cleanup" "rc=$rc_fail tor_exists=$(test -d "$box/tmp/tor_${mode}" && echo yes || echo no) an_exists=$(test -d "$box/tmp/an_${mode}" && echo yes || echo no) log=$(cat "$box/logs/unified_${mode}.log" 2>/dev/null || true)"
+        local tor_alive=false
+        if [[ -n "$recorded_tor_pid" ]] && kill -0 "$recorded_tor_pid" 2>/dev/null; then
+            tor_alive=true
+            kill -9 "$recorded_tor_pid" 2>/dev/null || true
+        fi
+        if [[ $rc_fail -eq 0 || -d "$box/tmp/tor_${mode}" || -d "$box/tmp/an_${mode}" || -z "$recorded_tor_pid" || "$tor_alive" == "true" ]] || \
+           ! grep -qF "$expected_msg" "$box/logs/unified_${mode}.log"; then
+            fail "run_instance $mode cleanup" "rc=$rc_fail tor_pid=$recorded_tor_pid tor_alive=$tor_alive tor_exists=$(test -d "$box/tmp/tor_${mode}" && echo yes || echo no) an_exists=$(test -d "$box/tmp/an_${mode}" && echo yes || echo no) log=$(cat "$box/logs/unified_${mode}.log" 2>/dev/null || true)"
             return
         fi
     done
