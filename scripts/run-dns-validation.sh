@@ -176,7 +176,8 @@ log() {
 
 # Helper: Count result files in directory
 count_results() {
-    find "$1" -name "dnshealth_*.json" 2>/dev/null | wc -l
+    [[ -d "$1" ]] || { echo 0; return 0; }
+    find "$1" -name "dnshealth_*.json" 2>/dev/null | wc -l | tr -d '[:space:]'
 }
 
 # Helper: Activate virtual environment
@@ -546,7 +547,7 @@ wait_for_bootstrap() {
         
         # Single grep pass to check status and get bootstrap percentage
         local log_status=""
-        [[ -f "$log_file" ]] && log_status=$(grep -E '(Successfully started Tor|Couldn.t launch Tor|Bootstrapped [0-9]+)' "$log_file" 2>/dev/null | tail -5)
+        [[ -f "$log_file" ]] && log_status=$(grep -E '(Successfully started Tor|Couldn.t launch Tor|Bootstrapped [0-9]+)' "$log_file" 2>/dev/null | tail -5 || true)
         
         # Check for successful bootstrap (bash pattern match - no subprocess)
         if [[ "$log_status" == *"Successfully started Tor"* ]]; then
@@ -564,7 +565,7 @@ wait_for_bootstrap() {
 
         # Fail fast if exitmap exited before completing bootstrap (re-check log once to avoid race)
         if [[ -n "$proc_pid" ]] && ! is_pid_running "$proc_pid"; then
-            [[ -f "$log_file" ]] && log_status=$(grep -E '(Successfully started Tor|Couldn.t launch Tor)' "$log_file" 2>/dev/null | tail -5)
+            [[ -f "$log_file" ]] && log_status=$(grep -E '(Successfully started Tor|Couldn.t launch Tor)' "$log_file" 2>/dev/null | tail -5 || true)
             if [[ "$log_status" == *"Successfully started Tor"* ]]; then
                 log "$instance_name: Bootstrap complete (${elapsed}s)"
                 [[ -n "$tor_dir" ]] && save_tor_cache "$tor_dir"
@@ -581,8 +582,8 @@ wait_for_bootstrap() {
         fi
         
         # Show progress (extract last bootstrap percentage)
-        local boot_pct
-        boot_pct=$(printf '%s\n' "$log_status" | sed -n 's/.*Bootstrapped \([0-9][0-9]*\).*/\1/p' | tail -1)
+        local boot_pct=""
+        boot_pct=$(printf '%s\n' "$log_status" | sed -n 's/.*Bootstrapped \([0-9][0-9]*\).*/\1/p' | tail -1 || true)
         log "$instance_name: Bootstrapping ${boot_pct:-0}% (${elapsed}s)"
     done
 }

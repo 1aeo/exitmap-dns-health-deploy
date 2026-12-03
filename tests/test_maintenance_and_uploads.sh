@@ -733,6 +733,8 @@ while args and args[0].startswith('-'):
         sig = getattr(signal, 'SIG' + sname) if not sname.startswith('SIG') else getattr(signal, sname)
     elif flag == '-k':
         kill_after = parse_dur(args.pop(0))
+if "MOCK_TIMEOUT_KILL_AFTER" in os.environ:
+    kill_after = parse_dur(os.environ["MOCK_TIMEOUT_KILL_AFTER"])
 
 timeout_sec = parse_dur(args.pop(0))
 cmd = args
@@ -800,9 +802,17 @@ with open(attempt_file, "w") as f:
 tor_proc = None
 if os.environ.get("MOCK_SPAWN_TOR_CHILD", "0") == "1":
     import subprocess
-    tor_proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    # Detach child into its own session/PGID when requested so cleanup_instance's tor.pid kill is exercised
+    tor_proc = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(60)"],
+        start_new_session=(os.environ.get("MOCK_DETACH_TOR_CHILD", "0") == "1"),
+    )
     with open(os.path.join(tor_dir, "tor.pid"), "w") as f:
         f.write(str(tor_proc.pid))
+    pid_record = os.environ.get("MOCK_TOR_PID_RECORD")
+    if pid_record:
+        with open(pid_record, "w") as f:
+            f.write(str(tor_proc.pid) + "\n")
 for cname in ("cached-consensus", "cached-descriptors", "cached-certs"):
     with open(os.path.join(tor_dir, cname), "w") as f:
         f.write(f"mock-{cname}\n")
@@ -1068,13 +1078,38 @@ test_run_instance_timeout_and_cleanup() {
     for mode in timeout_124 timeout_137 fail_exit2 zero_results; do
         local rc_fail=0
         local scan_to=15
-        [[ "$mode" == timeout_* ]] && scan_to=1
+        local kill_after_override=""
+        local expected_msg=""
+        case "$mode" in
+            timeout_124)
+                scan_to=1
+                expected_msg="ended after SIGINT (exit=124)"
+                ;;
+            timeout_137)
+                scan_to=1
+                kill_after_override="0.2"
+                expected_msg="killed after 2m grace (exit=137)"
+                ;;
+            fail_exit2)
+                expected_msg="Failed (exit=2)"
+                ;;
+            zero_results)
+                expected_msg="Completed with 0 results (exit=0)"
+                ;;
+        esac
+        local tor_pid_record="$box/logs/tor_pid_${mode}"
+        rm -f -- "$tor_pid_record"
         # shellcheck disable=SC2016
         env EXITMAP_TEST_MODE=1 PATH="$box/bin:$PATH" \
             EXITMAP_DIR="$box/exitmap" EXITMAP_BIN="$box/exitmap/bin/exitmap" \
             TOR_PROGRESS_CHECK_INTERVAL=1 TOR_BOOTSTRAP_TIMEOUT=10 TOR_MAX_BOOTSTRAP_RETRIES=1 \
-            SCAN_TIMEOUT="$scan_to" MOCK_EXITMAP_MODE="$mode" MOCK_SPAWN_TOR_CHILD=1 \
+            SCAN_TIMEOUT="$scan_to" MOCK_TIMEOUT_KILL_AFTER="$kill_after_override" \
+            MOCK_EXITMAP_MODE="$mode" MOCK_SPAWN_TOR_CHILD=1 MOCK_DETACH_TOR_CHILD=1 \
+            MOCK_TOR_PID_RECORD="$tor_pid_record" \
             bash -c '
+                if [[ -z "${MOCK_TIMEOUT_KILL_AFTER:-}" ]]; then
+                    unset MOCK_TIMEOUT_KILL_AFTER
+                fi
                 source "$1"
                 TMP_DIR="$2/tmp"
                 TOR_CACHE_DIR="$TMP_DIR/tor_cache"
@@ -1083,12 +1118,17 @@ test_run_instance_timeout_and_cleanup() {
                 : > "$UNIFIED_LOG"
                 run_instance "Inst_$3" "$2/tmp/tor_$3" "$2/tmp/an_$3" "$2/logs/inst_${3}.log"
             ' _ "$box/scripts/run-dns-validation.sh" "$box" "$mode" > "$box/logs/${mode}.out" 2>&1 || rc_fail=$?
-        if [[ $rc_fail -eq 0 || -d "$box/tmp/tor_${mode}" || -d "$box/tmp/an_${mode}" ]]; then
-            fail "run_instance $mode cleanup" "rc=$rc_fail tor_exists=$(test -d "$box/tmp/tor_${mode}" && echo yes || echo no) an_exists=$(test -d "$box/tmp/an_${mode}" && echo yes || echo no)"
+        local recorded_tor_pid=""
+        [[ -f "$tor_pid_record" ]] && read -r recorded_tor_pid < "$tor_pid_record" || true
+        if [[ $rc_fail -eq 0 || -d "$box/tmp/tor_${mode}" || -d "$box/tmp/an_${mode}" ]] || \
+           ! grep -qF "$expected_msg" "$box/logs/unified_${mode}.log" || \
+           [[ -n "$recorded_tor_pid" ]] && kill -0 "$recorded_tor_pid" 2>/dev/null; then
+            [[ -n "$recorded_tor_pid" ]] && kill -9 "$recorded_tor_pid" 2>/dev/null || true
+            fail "run_instance $mode cleanup" "rc=$rc_fail tor_exists=$(test -d "$box/tmp/tor_${mode}" && echo yes || echo no) an_exists=$(test -d "$box/tmp/an_${mode}" && echo yes || echo no) log=$(cat "$box/logs/unified_${mode}.log" 2>/dev/null || true)"
             return
         fi
     done
-    pass "run_instance cleans tor_dir, tor.pid, and analysis_dir on exit 124, 137, 2, and 0-results"
+    pass "run_instance cleans detached tor.pid, tor_dir, and analysis_dir on exit 124, 137, 2, and 0-results"
 }
 
 test_waves_split_and_cv_reconciliation() {
@@ -1293,19 +1333,27 @@ test_waves_split_and_cv_reconciliation() {
         return
     fi
 
-    # 5. wait_for_bootstrap extracts Bootstrapped NN% portably and cleanup_all flushes/removes TIMESTAMP temp files
+    # 5. wait_for_bootstrap handles empty early log under set -euo pipefail, parses Bootstrapped % portably,
+    #    count_results handles missing dir safely, and cleanup_all flushes/removes TIMESTAMP temp files
     local boot_out="" ts_clean="2026-12-03_00-00-05"
     # shellcheck disable=SC2016
     boot_out=$(env EXITMAP_TEST_MODE=1 TOR_PROGRESS_CHECK_INTERVAL=1 TOR_BOOTSTRAP_TIMEOUT=10 bash -c '
+        set -euo pipefail
         source "$1"
         TMP_DIR="$2/tmp"
         LOG_DIR="$2/logs"
         UNIFIED_LOG="$LOG_DIR/boot_pct.log"
         TIMESTAMP="$3"
         : > "$UNIFIED_LOG"
+
+        # count_results on nonexistent directory must return 0 without failing pipefail
+        missing_cnt=$(count_results "$TMP_DIR/nonexistent_dir")
+        [[ "$missing_cnt" == "0" ]] || exit 11
+
+        # Empty log on first poll must not abort wait_for_bootstrap under set -euo pipefail
         log_file="$TMP_DIR/exitmap_${TIMESTAMP}_cv1_w1.log"
-        echo "Bootstrapped 42% (loading_descriptors)" > "$log_file"
-        (sleep 1.5; echo "Successfully started Tor" >> "$log_file") &
+        : > "$log_file"
+        (sleep 1.2; echo "Bootstrapped 42% (loading_descriptors)" >> "$log_file"; sleep 1.2; echo "Successfully started Tor" >> "$log_file") &
         bg=$!
         wait_for_bootstrap "$log_file" "InstPct" "$TMP_DIR/tor_pct" "$bg"
         wait "$bg" 2>/dev/null || true
