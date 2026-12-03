@@ -3,7 +3,7 @@
 #
 # Modes:
 #   Single:           Default, one instance scans all relays
-#   Cross-validation: N instances scan ALL relays, pass if ANY succeeds
+#   Cross-validation: N instances scan ALL relays; pass if any succeeds and none return a wrong IP
 #   Split:            N instances divide relays, merge results
 #
 # Usage:
@@ -70,7 +70,7 @@ if [[ "${EXITMAP_TEST_MODE:-0}" != "1" ]]; then
                 echo ""
                 echo "Options:"
                 echo "  -c, --cross-validate N   Cross-validation mode with N instances"
-                echo "                           (all scan all relays, pass if any succeeds)"
+                echo "                           (all scan all relays; fails if any probe returns wrong IP)"
                 echo "  -s, --split N            Split mode with N instances"
                 echo "                           (divide relays among instances)"
                 echo "  -p, --parallel           Legacy: same as --cross-validate 2"
@@ -141,8 +141,10 @@ TOR_PROGRESS_CHECK_INTERVAL="${TOR_PROGRESS_CHECK_INTERVAL:-10}"
 # Timing constants
 INSTANCE_STAGGER_DELAY=5
 RETRY_WAIT_SECONDS=10
-# Outer stall timeout; kept above exitmap's 300s IDLE_TIMEOUT so exitmap runs teardown() cleanly
+# Legacy stall setting kept for config/test compatibility; watchdog replaced by SCAN_TIMEOUT
 SCAN_STALL_TIMEOUT="${SCAN_STALL_TIMEOUT:-360}"
+# Hard total wall-clock limit per exitmap run (seconds), enforced via timeout -s INT -k 2m
+SCAN_TIMEOUT="${SCAN_TIMEOUT:-2100}"
 
 # Persistent cache for Tor consensus/descriptors (survives exitmap cleanup)
 TOR_CACHE_DIR="$TMP_DIR/tor_cache"
@@ -247,29 +249,136 @@ register_pid() {
     MANAGED_PIDS+=("$1")
 }
 
-# Kill a process and its children by PID (safer than pattern matching)
+# Remove a reaped PID from cleanup tracking
+unregister_pid() {
+    local target=$1
+    [[ -z "$target" ]] && return 0
+    local -a kept=()
+    local p
+    for p in "${MANAGED_PIDS[@]:-}"; do
+        if [[ -n "$p" && "$p" != "$target" ]]; then
+            kept+=("$p")
+        fi
+    done
+    if [[ ${#kept[@]} -gt 0 ]]; then
+        MANAGED_PIDS=("${kept[@]}")
+    else
+        MANAGED_PIDS=()
+    fi
+}
+
+# Check whether any non-zombie process remains in a process group
+is_pgid_running() {
+    local pgid=$1
+    [[ -n "$pgid" && "$pgid" != "0" ]] || return 1
+    kill -0 -"$pgid" 2>/dev/null || return 1
+    local states st
+    states=$(ps -o stat= -g "$pgid" 2>/dev/null) || return 1
+    while IFS= read -r st; do
+        st="${st//[[:space:]]/}"
+        if [[ -n "$st" && "${st:0:1}" != "Z" ]]; then
+            return 0
+        fi
+    done <<< "$states"
+    return 1
+}
+
+# Kill a process and its children by PID or setsid process group (safer than pattern matching)
 kill_process_tree() {
     local pid=$1
-    [[ -z "$pid" ]] && return
-    
-    # Check if process exists
-    kill -0 "$pid" 2>/dev/null || return 0
-    
-    # Get process group ID and kill the group
-    local pgid
-    pgid=$(ps -o pgid= -p "$pid" 2>/dev/null | tr -d ' ') || true
-    
-    if [[ -n "$pgid" ]] && [[ "$pgid" != "0" ]]; then
-        # Kill process group (negative PID)
-        kill -TERM -"$pgid" 2>/dev/null || true
-        sleep 0.5
-        kill -9 -"$pgid" 2>/dev/null || true
+    [[ -z "$pid" || "$pid" == "$$" ]] && return 0
+
+    local my_pgid=""
+    my_pgid=$(ps -o pgid= -p $$ 2>/dev/null | tr -d '[:space:]') || true
+
+    local pgid=""
+    if kill -0 "$pid" 2>/dev/null; then
+        pgid=$(ps -o pgid= -p "$pid" 2>/dev/null | tr -d '[:space:]') || true
+    elif kill -0 -"$pid" 2>/dev/null; then
+        # setsid assigns PGID == leader PID even after timeout itself exits
+        pgid="$pid"
     else
-        # Fallback: kill individual process
-        kill -TERM "$pid" 2>/dev/null || true
-        sleep 0.5
-        kill -9 "$pid" 2>/dev/null || true
+        return 0
     fi
+
+    if [[ -n "$pgid" ]] && [[ "$pgid" != "0" ]] && [[ "$pgid" != "$my_pgid" ]]; then
+        # Kill separate process group (never our own PGID)
+        if is_pgid_running "$pgid"; then
+            kill -TERM -"$pgid" 2>/dev/null || true
+            sleep 0.5
+            if is_pgid_running "$pgid"; then
+                kill -9 -"$pgid" 2>/dev/null || true
+            fi
+        fi
+    else
+        # Fallback when child shares our PGID (e.g. background subshell) or PGID unavailable:
+        # terminate descendants first, then target PID directly
+        local child_pids="" cpid
+        child_pids=$(pgrep -P "$pid" 2>/dev/null) || true
+        for cpid in $child_pids; do
+            kill_process_tree "$cpid"
+        done
+        if is_pid_running "$pid"; then
+            kill -TERM "$pid" 2>/dev/null || true
+            sleep 0.5
+            if is_pid_running "$pid"; then
+                kill -9 "$pid" 2>/dev/null || true
+            fi
+        fi
+    fi
+}
+
+# Stop a timeout-wrapped run via SIGINT to its process group, then escalate if needed
+stop_timeout_run() {
+    local pid=$1
+    [[ -z "$pid" || "$pid" == "$$" ]] && return 0
+
+    local my_pgid=""
+    my_pgid=$(ps -o pgid= -p $$ 2>/dev/null | tr -d '[:space:]') || true
+
+    local pgid=""
+    if kill -0 "$pid" 2>/dev/null; then
+        pgid=$(ps -o pgid= -p "$pid" 2>/dev/null | tr -d '[:space:]') || true
+    elif kill -0 -"$pid" 2>/dev/null; then
+        pgid="$pid"
+    else
+        return 0
+    fi
+
+    local use_pgid=false
+    if [[ -n "$pgid" ]] && [[ "$pgid" != "0" ]] && [[ "$pgid" != "$my_pgid" ]]; then
+        use_pgid=true
+        kill -INT -"$pgid" 2>/dev/null || true
+    else
+        kill -INT "$pid" 2>/dev/null || true
+    fi
+
+    local waited=0
+    while [[ $waited -lt 10 ]]; do
+        if ! is_pid_running "$pid"; then
+            if ! $use_pgid || ! is_pgid_running "$pgid"; then
+                break
+            fi
+        fi
+        sleep 0.5
+        waited=$((waited + 1))
+    done
+    kill_process_tree "$pid"
+}
+
+# Merge per-instance attempt logs sequentially into UNIFIED_LOG and clean up
+flush_instance_log() {
+    local log_file=$1
+    [[ -n "$log_file" && "$log_file" != "${UNIFIED_LOG:-}" ]] || return 0
+    if [[ -n "${UNIFIED_LOG:-}" && -d "$(dirname "$UNIFIED_LOG")" ]]; then
+        if [[ -s "${log_file}.failed" ]]; then
+            cat "${log_file}.failed" >> "$UNIFIED_LOG" 2>/dev/null || true
+        fi
+        if [[ -s "$log_file" ]]; then
+            cat "$log_file" >> "$UNIFIED_LOG" 2>/dev/null || true
+        fi
+    fi
+    rm -f -- "${log_file}.failed" "$log_file" 2>/dev/null || true
 }
 
 # Cleanup a single tor directory (without pkill pattern matching)
@@ -319,7 +428,7 @@ cleanup_all() {
     done
     MANAGED_TOR_DIRS=()
     
-    # 4. Clean up any remaining tor directories from known paths
+    # 4. Clean up any remaining tor directories from known paths and active temp dirs
     for i in $(seq 1 16); do
         cleanup_instance "$TMP_DIR/exitmap_tor_$i"
         cleanup_instance "$TMP_DIR/exitmap_tor_w${i}_1"
@@ -329,6 +438,16 @@ cleanup_all() {
     done
     cleanup_instance "$TMP_DIR/exitmap_tor"
     cleanup_instance "$TMP_DIR/exitmap_tor_temp"
+    if [[ -d "${TMP_DIR:-}" ]]; then
+        local was_nullglob=false
+        shopt -q nullglob && was_nullglob=true
+        shopt -s nullglob
+        local extra_tor_dir
+        for extra_tor_dir in "$TMP_DIR"/exitmap_tor_*; do
+            [[ -d "$extra_tor_dir" ]] && cleanup_instance "$extra_tor_dir"
+        done
+        $was_nullglob || shopt -u nullglob
+    fi
     
     # 5. Remove redundant per-wave tor directories once shared cache is populated,
     #    and prune any stale exitmap_tor_* directories older than 24 hours.
@@ -347,9 +466,25 @@ cleanup_all() {
         find "$TMP_DIR" -mindepth 1 -maxdepth 1 -type d -name 'exitmap_tor_*' -mmin +1440 -exec rm -rf -- {} + 2>/dev/null || true
     fi
 
-    # 6. Cleanup temp files
-    rm -f "$LOCK_FILE" 2>/dev/null || true
-    rm -f "$TMP_DIR"/exitmap_fps_*.txt 2>/dev/null || true
+    # 6. Flush any remaining current-run instance logs and clean up temp files
+    local log_file
+    for log_file in "${INSTANCE_LOGS[@]:-}" "${WAVE_INSTANCE_LOGS[@]:-}"; do
+        [[ -n "$log_file" ]] && flush_instance_log "$log_file"
+    done
+    if [[ -n "${TIMESTAMP:-}" && -d "${TMP_DIR:-}" ]]; then
+        flush_instance_log "$TMP_DIR/exitmap_single_${TIMESTAMP}.log"
+        local was_nullglob=false
+        shopt -q nullglob && was_nullglob=true
+        shopt -s nullglob
+        for log_file in "$TMP_DIR"/exitmap_"${TIMESTAMP}"_*.log; do
+            [[ -f "$log_file" ]] && flush_instance_log "$log_file"
+        done
+        $was_nullglob || shopt -u nullglob
+        rm -f -- "$TMP_DIR"/exitmap_fps_*"${TIMESTAMP}"* \
+                 "$TMP_DIR/wave_stats_${TIMESTAMP}.jsonl" \
+                 "$TMP_DIR/bootstrap_temp_${TIMESTAMP}.log" 2>/dev/null || true
+    fi
+    rm -f -- "$LOCK_FILE" "$TMP_DIR"/exitmap_fps_*.txt "$TMP_DIR/bootstrap_temp.log" 2>/dev/null || true
 }
 
 # Helper: Save cached Tor files to persistent storage
@@ -446,25 +581,31 @@ wait_for_bootstrap() {
         fi
         
         # Show progress (extract last bootstrap percentage)
-        local boot_pct=$(echo "$log_status" | grep -oP 'Bootstrapped \K\d+' | tail -1)
+        local boot_pct
+        boot_pct=$(printf '%s\n' "$log_status" | sed -n 's/.*Bootstrapped \([0-9][0-9]*\).*/\1/p' | tail -1)
         log "$instance_name: Bootstrapping ${boot_pct:-0}% (${elapsed}s)"
     done
 }
 
-# Wait for scan completion
+# Wait for scan completion (hard wall limit enforced by timeout around exitmap)
 wait_for_scan() {
     local log_file=$1
     local analysis_dir=$2
     local instance_name=$3
+    local proc_pid="${4:-}"
     local start_time=$(date +%s)
-    local last_count=0
-    local stall_time=0
     
     while true; do
         sleep "$TOR_PROGRESS_CHECK_INTERVAL"
         
-        # Check if process is still running
-        if ! pgrep -f "analysis-dir $analysis_dir" > /dev/null 2>&1; then
+        # Check if timeout/exitmap process is still running
+        if [[ -n "$proc_pid" ]]; then
+            if ! is_pid_running "$proc_pid"; then
+                local count=$(count_results "$analysis_dir")
+                log "$instance_name: Scan finished with $count results"
+                return 0
+            fi
+        elif ! pgrep -f "analysis-dir $analysis_dir" > /dev/null 2>&1; then
             local count=$(count_results "$analysis_dir")
             log "$instance_name: Scan finished with $count results"
             return 0
@@ -484,14 +625,15 @@ wait_for_scan() {
             progress_json=$(python3 "$DEPLOY_DIR/scripts/parse_exitmap_log.py" "$log_file" 2>/dev/null) || progress_json='{}'
             
             # Extract values from JSON using Python (safer than jq dependency)
-            local probed total pct total_ok total_timeout total_failed
-            read probed total pct total_ok total_timeout total_failed <<< $(python3 -c "
+            local probed=0 total=0 pct=0 total_ok=0 total_timeout=0 total_failed=0
+            read -r probed total pct total_ok total_timeout total_failed <<< "$(python3 -c "
 import json, sys
 try:
-    d = json.loads('$progress_json')
+    d = json.loads(sys.argv[1])
     print(d.get('probed',0), d.get('total',0), d.get('pct',0), d.get('ok',0), d.get('timeout',0), d.get('failed',0))
-except: print('0 0 0 0 0 0')
-" 2>/dev/null)
+except Exception:
+    print('0 0 0 0 0 0')
+" "$progress_json" 2>/dev/null || echo '0 0 0 0 0 0')" || true
             
             if [[ "$probed" -gt 0 ]] && [[ "$total" -gt 0 ]]; then
                 probes_sent="${probed}/${total} (${pct}%) probes sent"
@@ -501,35 +643,16 @@ except: print('0 0 0 0 0 0')
             fi
         fi
         
-        # Check for stall (no new results after getting some)
-        if [ "$count" -eq "$last_count" ] && [ "$count" -gt 0 ]; then
-            stall_time=$((stall_time + TOR_PROGRESS_CHECK_INTERVAL))
-            if [ $stall_time -ge "$SCAN_STALL_TIMEOUT" ]; then
-                log "$instance_name: Scan appears stalled, considering complete"
-                return 0
-            fi
-            # Show stall warning with time remaining
-            local stall_remain=$((SCAN_STALL_TIMEOUT - stall_time))
-            # Order: probes sent | results | stalled | breakdown
-            if [[ -n "$probes_sent" ]]; then
-                log "$instance_name: Scanning... | $probes_sent | $count/$total (${results_pct}%) probes received (${elapsed}s) [stalled ${stall_time}s, ${stall_remain}s to timeout] | $results_breakdown"
-            else
-                log "$instance_name: Scanning... $count probes received (${elapsed}s) [stalled ${stall_time}s, ${stall_remain}s to timeout]"
-            fi
+        # Order: probes sent | results | breakdown
+        if [[ -n "$probes_sent" ]]; then
+            log "$instance_name: Scanning... | $probes_sent | $count/$total (${results_pct}%) probes received (${elapsed}s) | $results_breakdown"
         else
-            stall_time=0
-            # Order: probes sent | results | breakdown
-            if [[ -n "$probes_sent" ]]; then
-                log "$instance_name: Scanning... | $probes_sent | $count/$total (${results_pct}%) probes received (${elapsed}s) | $results_breakdown"
-            else
-                log "$instance_name: Scanning... $count probes received (${elapsed}s)"
-            fi
+            log "$instance_name: Scanning... $count probes received (${elapsed}s)"
         fi
-        last_count=$count
     done
 }
 
-# Run a single exitmap instance with retry
+# Run a single exitmap instance with bootstrap retry and wall-clock timeout
 # Arguments: instance_name tor_dir analysis_dir log_file [exit_file]
 run_instance() {
     local instance_name=$1
@@ -537,64 +660,139 @@ run_instance() {
     local analysis_dir=$3
     local log_file=$4
     local exit_file="${5:-}"
-    
-    mkdir -p "$analysis_dir"
+
+    if [[ ! "${SCAN_TIMEOUT:-}" =~ ^[1-9][0-9]*$ ]]; then
+        log "$instance_name: Error: SCAN_TIMEOUT must be a positive integer, got: ${SCAN_TIMEOUT:-<empty>}"
+        return 1
+    fi
+
+    if [[ "$log_file" != "$UNIFIED_LOG" ]]; then
+        mkdir -p "$(dirname "$log_file")"
+        : > "$log_file"
+        : > "${log_file}.failed"
+    fi
+
     activate_venv
-    
+
+    local python_bin=""
+    if [[ -x "$EXITMAP_DIR/.venv/bin/python" ]]; then
+        python_bin="$EXITMAP_DIR/.venv/bin/python"
+    elif [[ -x "$EXITMAP_DIR/venv/bin/python" ]]; then
+        python_bin="$EXITMAP_DIR/venv/bin/python"
+    else
+        python_bin=$(command -v python3)
+    fi
+
     # Build command (use absolute path to exitmap)
-    local cmd="python3 $EXITMAP_BIN dnshealth"
-    cmd="$cmd -t $tor_dir"
-    cmd="$cmd --build-delay ${BUILD_DELAY}"
-    cmd="$cmd --delay-noise ${DELAY_NOISE}"
-    cmd="$cmd --analysis-dir $analysis_dir"
+    local -a cmd=(
+        "$python_bin" "$EXITMAP_BIN" dnshealth
+        -t "$tor_dir"
+        --build-delay "$BUILD_DELAY"
+        --delay-noise "$DELAY_NOISE"
+        --analysis-dir "$analysis_dir"
+    )
     
     if [[ -n "${FIRST_HOP:-}" ]]; then
-        cmd="$cmd --first-hop $FIRST_HOP"
+        cmd+=(--first-hop "$FIRST_HOP")
     fi
     
-    # Use exit file if provided (for split mode)
+    # Use exit file if provided (for wave/split mode)
     if [[ -n "$exit_file" ]] && [[ -f "$exit_file" ]]; then
-        cmd="$cmd --exit-file $exit_file"
+        cmd+=(--exit-file "$exit_file")
     elif [[ "${ALL_EXITS:-true}" == "true" ]]; then
-        cmd="$cmd --all-exits"
+        cmd+=(--all-exits)
     fi
     
     # Track this tor directory for cleanup
     MANAGED_TOR_DIRS+=("$tor_dir")
     
-    # Retry loop
+    # Retry loop (retries only if Tor bootstrap itself fails before scan starts)
     for attempt in $(seq 1 "$TOR_MAX_BOOTSTRAP_RETRIES"); do
         log "$instance_name: Attempt $attempt/$TOR_MAX_BOOTSTRAP_RETRIES"
-        
-        # Prepare tor directory (cleanup + create + restore cache)
+
+        # Preserve failed bootstrap attempt log locally so parallel retries never race on UNIFIED_LOG
+        if [[ $attempt -gt 1 ]] && [[ -s "$log_file" ]] && [[ "$log_file" != "$UNIFIED_LOG" ]]; then
+            cat "$log_file" >> "${log_file}.failed"
+            : > "$log_file"
+        fi
+
+        # Start with clean analysis and tor directories for each attempt
+        rm -rf -- "$analysis_dir"
+        mkdir -p "$analysis_dir"
         prepare_tor_dir "$tor_dir"
         
-        # Start exitmap in its own process group for clean termination
+        # Start exitmap under timeout in its own session/process group
         # PYTHONUNBUFFERED=1 forces immediate output so progress lines are visible in real-time
-        setsid bash -c "PYTHONUNBUFFERED=1 $cmd" >> "$log_file" 2>&1 &
+        PYTHONUNBUFFERED=1 setsid timeout -s INT -k 2m "$SCAN_TIMEOUT" "${cmd[@]}" >> "$log_file" 2>&1 &
         local pid=$!
         register_pid "$pid"
         
         # Wait for bootstrap
         if wait_for_bootstrap "$log_file" "$instance_name" "$tor_dir" "$pid"; then
-            # Bootstrap succeeded, wait for scan
-            wait_for_scan "$log_file" "$analysis_dir" "$instance_name"
-            # Kill the process tree after scan completes or stalls (it may still be running)
-            kill_process_tree "$pid"
-            wait $pid 2>/dev/null || true
-            
-            local count=$(count_results "$analysis_dir")
-            if [ "$count" -gt 0 ]; then
-                log "$instance_name: Success with $count results"
-                return 0
-            else
-                log "$instance_name: Completed but no results"
-            fi
+            # Bootstrap succeeded, wait for timeout/exitmap to finish
+            wait_for_scan "$log_file" "$analysis_dir" "$instance_name" "$pid"
+
+            local exitmap_rc=0
+            wait "$pid" || exitmap_rc=$?
+            unregister_pid "$pid"
+            log "$instance_name: exitmap exited with status $exitmap_rc"
+
+            # Record any give-up warnings into the wrapper's log
+            local giveup_line
+            while IFS= read -r giveup_line; do
+                [[ -n "$giveup_line" ]] && log "$instance_name: Give-up warning: $giveup_line"
+            done < <(grep -E 'No message (from a module process|on the IPC queue) for [0-9]+ seconds' "$log_file" 2>/dev/null | grep -v 'Give-up warning:' || true)
+
+            case "$exitmap_rc" in
+                0)
+                    kill_process_tree "$pid"
+                    local count=$(count_results "$analysis_dir")
+                    if [[ "$count" -gt 0 ]]; then
+                        save_tor_cache "$tor_dir"
+                        cleanup_instance "$tor_dir"
+                        log "$instance_name: Success with $count results (exit=0)"
+                        return 0
+                    fi
+                    log "$instance_name: Completed with 0 results (exit=0); discarding results"
+                    cleanup_instance "$tor_dir"
+                    rm -rf -- "$tor_dir" "$analysis_dir"
+                    return 1
+                    ;;
+                124)
+                    log "$instance_name: Timed out at ${SCAN_TIMEOUT}s limit; ended after SIGINT (exit=124); discarding results"
+                    kill_process_tree "$pid"
+                    cleanup_instance "$tor_dir"
+                    rm -rf -- "$tor_dir" "$analysis_dir"
+                    return 1
+                    ;;
+                137)
+                    log "$instance_name: Timed out at ${SCAN_TIMEOUT}s limit; killed after 2m grace (exit=137); discarding results"
+                    kill_process_tree "$pid"
+                    cleanup_instance "$tor_dir"
+                    rm -rf -- "$tor_dir" "$analysis_dir"
+                    return 1
+                    ;;
+                *)
+                    log "$instance_name: Failed (exit=$exitmap_rc); discarding results"
+                    kill_process_tree "$pid"
+                    cleanup_instance "$tor_dir"
+                    rm -rf -- "$tor_dir" "$analysis_dir"
+                    return 1
+                    ;;
+            esac
         fi
         
-        # Kill process tree and retry
+        # Bootstrap failed or timed out: signal timeout's process group and reap status
+        if is_pid_running "$pid" || is_pgid_running "$pid"; then
+            stop_timeout_run "$pid"
+        fi
+        local boot_rc=0
+        wait "$pid" || boot_rc=$?
+        unregister_pid "$pid"
+        log "$instance_name: Bootstrap attempt $attempt/$TOR_MAX_BOOTSTRAP_RETRIES failed (exitmap exit=$boot_rc)"
         kill_process_tree "$pid"
         cleanup_instance "$tor_dir"
+        rm -rf -- "$analysis_dir"
         
         if [ $attempt -lt "$TOR_MAX_BOOTSTRAP_RETRIES" ]; then
             log "$instance_name: Waiting ${RETRY_WAIT_SECONDS}s before retry..."
@@ -616,8 +814,8 @@ merge_analysis_dirs() {
     mkdir -p "$merged_dir"
     for dir in "${analysis_dirs[@]}"; do
         if [[ -d "$dir" ]]; then
-            # Use cp -t with + terminator for efficiency (batch copy)
-            find "$dir" -name "dnshealth_*.json" -exec cp -t "$merged_dir" {} + 2>/dev/null || true
+            # Portable batch copy across GNU and BSD find/cp
+            find "$dir" -name "dnshealth_*.json" -exec sh -c 'dst="$1"; shift; cp -- "$@" "$dst/"' _ "$merged_dir" {} + 2>/dev/null || true
         fi
     done
 }
@@ -724,7 +922,8 @@ finalize_report() {
     cp "$report_file" "$latest_report"
     
     # Update files.json manifest
-    find "$output_dir" -maxdepth 1 -name "dns_health_*.json" -printf '%f\n' 2>/dev/null \
+    find "$output_dir" -maxdepth 1 -name "dns_health_*.json" 2>/dev/null \
+        | sed 's|.*/||' \
         | sort -r \
         | head -100 \
         | python3 -c "import sys, json; print(json.dumps([l.strip() for l in sys.stdin if l.strip()]))" \
@@ -813,7 +1012,8 @@ start_parallel_instances() {
         local tor_dir="$TMP_DIR/exitmap_tor_$i"
         local analysis_dir="${TMP_DIR}/analysis_${TIMESTAMP}_${mode_prefix}$i"
         # Temp log for progress tracking (merged into unified log after completion)
-        local log_file="$TMP_DIR/exitmap_${mode_prefix}$i.log"
+        local log_file="$TMP_DIR/exitmap_${TIMESTAMP}_${mode_prefix}$i.log"
+        : > "$log_file"
         
         INSTANCE_ANALYSIS_DIRS+=("$analysis_dir")
         INSTANCE_LOGS+=("$log_file")
@@ -835,25 +1035,30 @@ start_parallel_instances() {
 
 # Helper: Wait for all parallel instances to complete
 # Returns 0 if any succeeded, 1 if all failed
+# Populates SUCCEEDED_INSTANCE_ANALYSIS_DIRS with exit=0 dirs
 # Also merges instance logs into unified log
 wait_parallel_instances() {
     local mode_prefix=$1
     local any_success=false
+    SUCCEEDED_INSTANCE_ANALYSIS_DIRS=()
     
     for i in "${!INSTANCE_PIDS[@]}"; do
         local exit_code=0
         wait "${INSTANCE_PIDS[$i]}" || exit_code=$?
-        log "${mode_prefix}Instance$((i+1)) exit: $exit_code"
-        [[ $exit_code -eq 0 ]] && any_success=true
+        log "${mode_prefix}Instance$((i+1)) wrapper exit: $exit_code"
+        if [[ $exit_code -eq 0 ]]; then
+            any_success=true
+            SUCCEEDED_INSTANCE_ANALYSIS_DIRS+=("${INSTANCE_ANALYSIS_DIRS[$i]}")
+        else
+            rm -rf -- "${INSTANCE_ANALYSIS_DIRS[$i]}"
+        fi
     done
     
     # Merge instance logs into unified log and clean up
-    for log_file in "${INSTANCE_LOGS[@]}"; do
-        if [[ -f "$log_file" ]]; then
-            cat "$log_file" >> "$UNIFIED_LOG"
-            rm -f "$log_file"
-        fi
+    for log_file in "${INSTANCE_LOGS[@]:-}"; do
+        [[ -n "$log_file" ]] && flush_instance_log "$log_file"
     done
+    INSTANCE_LOGS=()
     
     $any_success
 }
@@ -862,18 +1067,23 @@ wait_parallel_instances() {
 run_single() {
     local tor_dir="$TMP_DIR/exitmap_tor"
     local analysis_dir="${TMP_DIR}/analysis_${TIMESTAMP}"
-    # Use unified log directly for single instance mode
-    local log_file="$UNIFIED_LOG"
+    local log_file="${TMP_DIR}/exitmap_single_${TIMESTAMP}.log"
+    : > "$log_file"
     
     log "=== Single Instance Mode ==="
     
-    if run_instance "Instance" "$tor_dir" "$analysis_dir" "$log_file"; then
+    local run_rc=0
+    run_instance "Instance" "$tor_dir" "$analysis_dir" "$log_file" || run_rc=$?
+    flush_instance_log "$log_file"
+
+    if [[ $run_rc -eq 0 ]]; then
         if aggregate_results "$OUTPUT_DIR" "$analysis_dir"; then
             do_uploads
             return 0
         fi
         return 1
     else
+        rm -rf -- "$analysis_dir"
         return 1
     fi
 }
@@ -906,12 +1116,13 @@ get_all_fingerprints() {
     
     log "Bootstrapping Tor to get relay list..."
     local temp_tor_dir="$TMP_DIR/exitmap_tor_temp"
-    local temp_log="$TMP_DIR/bootstrap_temp.log"
+    local temp_log="$TMP_DIR/bootstrap_temp_${TIMESTAMP}.log"
     
     prepare_tor_dir "$temp_tor_dir"
     activate_venv
     
     # Quick bootstrap to get consensus
+    local boot_rc=0
     python3 -c "
 import stem.process
 import os
@@ -936,22 +1147,24 @@ try:
 except Exception as e:
     print(f'Bootstrap failed: {e}', file=sys.stderr)
     sys.exit(1)
-" > "$temp_log" 2>&1
+" > "$temp_log" 2>&1 || boot_rc=$?
     
-    if [ $? -ne 0 ]; then
+    if [[ $boot_rc -ne 0 ]]; then
         log "Failed to bootstrap Tor for relay list"
-        cat "$temp_log"
+        [[ -f "$temp_log" ]] && cat "$temp_log"
+        rm -f -- "$temp_log"
         cleanup_instance "$temp_tor_dir"
         return 1
     fi
+    rm -f -- "$temp_log"
     
     # Extract fingerprints to single file
+    local result=0
     python3 "$DEPLOY_DIR/scripts/get_exit_fingerprints.py" \
         "$temp_tor_dir" \
         --output "$output_file" \
-        $([[ "${ALL_EXITS:-true}" == "true" ]] && echo "--all-exits" || echo "")
+        $([[ "${ALL_EXITS:-true}" == "true" ]] && echo "--all-exits" || echo "") || result=$?
     
-    local result=$?
     cleanup_instance "$temp_tor_dir"
     
     if [[ $result -ne 0 ]] || [[ ! -f "$output_file" ]]; then
@@ -973,7 +1186,8 @@ run_single_wave() {
     local wave_file=$3
     local n=$4
     
-    local wave_relay_count=$(wc -l < "$wave_file")
+    local wave_relay_count
+    wave_relay_count=$(wc -l < "$wave_file" | tr -d '[:space:]')
     log "=== Wave $wave/$total_waves ($wave_relay_count relays) ==="
     log_wave_progress "$wave" "start"
     
@@ -987,7 +1201,8 @@ run_single_wave() {
     for i in $(seq 1 $n); do
         local tor_dir="$TMP_DIR/exitmap_tor_w${wave}_$i"
         local analysis_dir="${TMP_DIR}/analysis_${TIMESTAMP}_cv${i}_w${wave}"
-        local log_file="$TMP_DIR/exitmap_cv${i}_w${wave}.log"
+        local log_file="$TMP_DIR/exitmap_${TIMESTAMP}_cv${i}_w${wave}.log"
+        : > "$log_file"
         
         WAVE_INSTANCE_ANALYSIS_DIRS+=("$analysis_dir")
         WAVE_INSTANCE_LOGS+=("$log_file")
@@ -1002,21 +1217,26 @@ run_single_wave() {
     
     log "Wave $wave: Started $n instances (PIDs: ${WAVE_INSTANCE_PIDS[*]})"
     
-    # Wait for all instances in this wave
+    # Wait for all instances in this wave; retain results only from exit=0 runs
     local any_success=false
+    local -a succeeded_dirs=()
     for i in "${!WAVE_INSTANCE_PIDS[@]}"; do
         local exit_code=0
         wait "${WAVE_INSTANCE_PIDS[$i]}" || exit_code=$?
-        [[ $exit_code -eq 0 ]] && any_success=true
+        log "cv$((i+1))_w${wave}: wrapper exit: $exit_code"
+        if [[ $exit_code -eq 0 ]]; then
+            any_success=true
+            succeeded_dirs+=("${WAVE_INSTANCE_ANALYSIS_DIRS[$i]}")
+        else
+            rm -rf -- "${WAVE_INSTANCE_ANALYSIS_DIRS[$i]}"
+        fi
     done
     
     # Merge instance logs into unified log
-    for log_file in "${WAVE_INSTANCE_LOGS[@]}"; do
-        if [[ -f "$log_file" ]]; then
-            cat "$log_file" >> "$UNIFIED_LOG"
-            rm -f "$log_file"
-        fi
+    for log_file in "${WAVE_INSTANCE_LOGS[@]:-}"; do
+        [[ -n "$log_file" ]] && flush_instance_log "$log_file"
     done
+    WAVE_INSTANCE_LOGS=()
     
     local wave_end=$(date +%s)
     local wave_duration=$((wave_end - wave_start))
@@ -1024,13 +1244,13 @@ run_single_wave() {
     log_wave_progress "$wave" "end"
     log "Wave $wave completed in ${wave_duration}s"
     
-    # Accumulate analysis dirs for final aggregation
-    ALL_WAVE_ANALYSIS_DIRS+=("${WAVE_INSTANCE_ANALYSIS_DIRS[@]}")
-    
-    # Record wave stats
-    echo "{\"wave\": $wave, \"relays\": $wave_relay_count, \"duration_sec\": $wave_duration, \"retries\": ${WAVE_RETRY_COUNT:-0}, \"batch_size\": $WAVE_BATCH_SIZE}" >> "$WAVE_STATS_FILE"
-    
-    $any_success
+    # Accumulate analysis dirs and wave stats ONLY when at least one instance succeeded
+    if $any_success && [[ ${#succeeded_dirs[@]} -gt 0 ]]; then
+        ALL_WAVE_ANALYSIS_DIRS+=("${succeeded_dirs[@]}")
+        echo "{\"wave\": $wave, \"relays\": $wave_relay_count, \"duration_sec\": $wave_duration, \"retries\": ${WAVE_RETRY_COUNT:-0}, \"batch_size\": $WAVE_BATCH_SIZE}" >> "$WAVE_STATS_FILE"
+        return 0
+    fi
+    return 1
 }
 
 # Run a wave with retry logic
@@ -1049,14 +1269,14 @@ run_wave_with_retry() {
             return 0
         fi
         
-        ((WAVE_RETRY_COUNT++))
+        WAVE_RETRY_COUNT=$((WAVE_RETRY_COUNT + 1))
         if [[ $WAVE_RETRY_COUNT -ge $max_retries ]]; then
             log "Wave $wave failed after $WAVE_RETRY_COUNT retries"
             return 1
         fi
         
-        log "Wave $wave failed, retry $WAVE_RETRY_COUNT/$max_retries in 10s..."
-        sleep 10
+        log "Wave $wave failed, retry $WAVE_RETRY_COUNT/$max_retries in ${RETRY_WAIT_SECONDS}s..."
+        sleep "$RETRY_WAIT_SECONDS"
     done
 }
 
@@ -1075,14 +1295,15 @@ run_cross_validate_waves() {
         return 1
     fi
     
-    local total_relays=$(wc -l < "$fps_all")
+    local total_relays
+    total_relays=$(wc -l < "$fps_all" | tr -d '[:space:]')
     local total_waves=$(( (total_relays + WAVE_BATCH_SIZE - 1) / WAVE_BATCH_SIZE ))
     
     log "Processing $total_relays relays in $total_waves waves of $WAVE_BATCH_SIZE"
     
     # Initialize wave stats file
     WAVE_STATS_FILE="$TMP_DIR/wave_stats_${TIMESTAMP}.jsonl"
-    > "$WAVE_STATS_FILE"
+    : > "$WAVE_STATS_FILE"
     
     # Initialize global array for all analysis directories
     ALL_WAVE_ANALYSIS_DIRS=()
@@ -1100,9 +1321,9 @@ run_cross_validate_waves() {
         sed -n "${start_line},${end_line}p" "$fps_all" > "$wave_file"
         
         if run_wave_with_retry "$wave" "$total_waves" "$wave_file" "$n"; then
-            ((waves_succeeded++))
+            waves_succeeded=$((waves_succeeded + 1))
         else
-            ((waves_failed++))
+            waves_failed=$((waves_failed + 1))
         fi
         
         # Clean up wave file
@@ -1117,16 +1338,18 @@ run_cross_validate_waves() {
     [[ $waves_failed -gt 0 ]] && log "Waves failed: $waves_failed"
     
     # Aggregate all results with cross-validation
+    local agg_rc=1
     if [[ $waves_succeeded -gt 0 && ${#ALL_WAVE_ANALYSIS_DIRS[@]} -gt 0 ]]; then
         if aggregate_results "$OUTPUT_DIR" --cross-validate --wave-stats "$WAVE_STATS_FILE" "${ALL_WAVE_ANALYSIS_DIRS[@]}"; then
+            rm -f -- "$WAVE_STATS_FILE"
             do_uploads
             return 0
         fi
-        return 1
     else
         log "No results to aggregate"
-        return 1
     fi
+    rm -f -- "$WAVE_STATS_FILE"
+    return "$agg_rc"
 }
 
 # Mode: Cross-validation (N instances scan ALL relays)
@@ -1146,7 +1369,7 @@ run_cross_validate() {
     local any_success=false
     wait_parallel_instances "CV-" && any_success=true
     
-    if $any_success && aggregate_results "$OUTPUT_DIR" --cross-validate "${INSTANCE_ANALYSIS_DIRS[@]}"; then
+    if $any_success && [[ ${#SUCCEEDED_INSTANCE_ANALYSIS_DIRS[@]} -gt 0 ]] && aggregate_results "$OUTPUT_DIR" --cross-validate "${SUCCEEDED_INSTANCE_ANALYSIS_DIRS[@]}"; then
         do_uploads
         return 0
     fi
@@ -1162,12 +1385,13 @@ run_split() {
     # First, bootstrap a temporary Tor to get the relay list
     log "Bootstrapping Tor to get relay list..."
     local temp_tor_dir="$TMP_DIR/exitmap_tor_temp"
-    local temp_log="$TMP_DIR/bootstrap_temp.log"
+    local temp_log="$TMP_DIR/bootstrap_temp_${TIMESTAMP}.log"
     
     prepare_tor_dir "$temp_tor_dir"
     activate_venv
     
     # Quick bootstrap to get consensus
+    local boot_rc=0
     python3 -c "
 import stem.process
 import os
@@ -1192,29 +1416,39 @@ try:
 except Exception as e:
     print(f'Bootstrap failed: {e}', file=sys.stderr)
     sys.exit(1)
-" > "$temp_log" 2>&1
+" > "$temp_log" 2>&1 || boot_rc=$?
     
-    if [ $? -ne 0 ]; then
+    if [[ $boot_rc -ne 0 ]]; then
         log "Failed to bootstrap Tor for relay list"
-        cat "$temp_log"
+        [[ -f "$temp_log" ]] && cat "$temp_log"
+        rm -f -- "$temp_log"
+        cleanup_instance "$temp_tor_dir"
         return 1
     fi
+    rm -f -- "$temp_log"
     
     # Extract and split fingerprints (set global FPS_BASE for helper)
     FPS_BASE="${TMP_DIR}/exitmap_fps_${TIMESTAMP}"
     log "Extracting and splitting relay fingerprints..."
+    local fp_rc=0
     python3 "$DEPLOY_DIR/scripts/get_exit_fingerprints.py" \
         "$temp_tor_dir" \
         --output "$FPS_BASE" \
         --split "$n" \
-        $([[ "${ALL_EXITS:-true}" == "true" ]] && echo "--all-exits" || echo "")
+        $([[ "${ALL_EXITS:-true}" == "true" ]] && echo "--all-exits" || echo "") || fp_rc=$?
     
     cleanup_instance "$temp_tor_dir"
+    if [[ $fp_rc -ne 0 ]]; then
+        log "Failed to extract split fingerprints"
+        rm -f -- "${FPS_BASE}".* 2>/dev/null || true
+        return 1
+    fi
     
     # Verify split files exist
     for i in $(seq 1 $n); do
         if [[ ! -f "${FPS_BASE}.$i" ]]; then
             log "Split file ${FPS_BASE}.$i not found"
+            rm -f -- "${FPS_BASE}".* 2>/dev/null || true
             return 1
         fi
         local count=$(wc -l < "${FPS_BASE}.$i")
@@ -1227,9 +1461,18 @@ except Exception as e:
     wait_parallel_instances "Split-" && any_success=true
     
     # Clean up split files
-    rm -f ${FPS_BASE}.* 2>/dev/null || true
+    rm -f -- "${FPS_BASE}".* 2>/dev/null || true
     
-    if $any_success && aggregate_results "$OUTPUT_DIR" "${INSTANCE_ANALYSIS_DIRS[@]}"; then
+    if ! $any_success || [[ ${#SUCCEEDED_INSTANCE_ANALYSIS_DIRS[@]} -ne $n ]]; then
+        log "Split mode incomplete: ${#SUCCEEDED_INSTANCE_ANALYSIS_DIRS[@]}/$n instances succeeded; discarding partial results"
+        local d
+        for d in "${SUCCEEDED_INSTANCE_ANALYSIS_DIRS[@]:-}"; do
+            [[ -n "$d" ]] && rm -rf -- "$d"
+        done
+        return 1
+    fi
+
+    if aggregate_results "$OUTPUT_DIR" "${SUCCEEDED_INSTANCE_ANALYSIS_DIRS[@]}"; then
         do_uploads
         return 0
     fi
@@ -1315,8 +1558,25 @@ maintain_logs() {
     fi
 }
 
+# Validate runner config and external dependencies before starting a scan
+validate_runner_config() {
+    if [[ ! "${SCAN_TIMEOUT:-}" =~ ^[1-9][0-9]*$ ]]; then
+        echo "Error: SCAN_TIMEOUT must be a positive integer, got: ${SCAN_TIMEOUT:-<empty>}" >&2
+        return 1
+    fi
+    local cmd
+    for cmd in timeout setsid; do
+        if ! command -v "$cmd" >/dev/null 2>&1; then
+            echo "Error: Required command '$cmd' not found in PATH" >&2
+            return 1
+        fi
+    done
+}
+
 # Main entry point
 main() {
+    validate_runner_config
+
     mkdir -p "$OUTPUT_DIR" "$LOG_DIR" "$TMP_DIR"
     if [[ ! -k "$TMP_DIR" ]]; then
         chmod 700 "$TMP_DIR"
@@ -1330,7 +1590,7 @@ main() {
     log "=============================================="
     log "DNS Health Validation"
     log "=============================================="
-    log "Started: $(date -Iseconds)"
+    log "Started: $(date -Iseconds 2>/dev/null || date '+%Y-%m-%dT%H:%M:%S%z')"
     log "Hostname: $(hostname)"
     log "Mode: $MODE"
     if [[ "$MODE" != "single" ]]; then
@@ -1348,7 +1608,7 @@ main() {
     log "TOR_BOOTSTRAP_TIMEOUT: ${TOR_BOOTSTRAP_TIMEOUT}s"
     log "TOR_MAX_BOOTSTRAP_RETRIES: $TOR_MAX_BOOTSTRAP_RETRIES"
     log "TOR_PROGRESS_CHECK_INTERVAL: ${TOR_PROGRESS_CHECK_INTERVAL}s"
-    log "SCAN_STALL_TIMEOUT: ${SCAN_STALL_TIMEOUT}s"
+    log "SCAN_TIMEOUT: ${SCAN_TIMEOUT}s"
     if [[ "$MODE" != "single" ]] && [[ "${MAX_PENDING_CIRCUITS:-128}" -lt 128 ]]; then
         log "MAX_PENDING_CIRCUITS: ${MAX_PENDING_CIRCUITS} (auto-scaled for $INSTANCE_COUNT instances)"
     else
@@ -1414,7 +1674,7 @@ main() {
     log "=============================================="
     log "Duration: ${duration}s ($((duration / 60))m $((duration % 60))s)"
     log "Exit code: $exit_code"
-    log "Ended: $(date -Iseconds)"
+    log "Ended: $(date -Iseconds 2>/dev/null || date '+%Y-%m-%dT%H:%M:%S%z')"
     
     # Log final statistics only if this run produced a new report
     local this_run_report="${OUTPUT_DIR}/dns_health_${TIMESTAMP}.json"
