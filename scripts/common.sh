@@ -33,7 +33,7 @@ validate_config() {
     [[ -f "$config_file" ]] || return 1
     
     local perms
-    perms=$(stat -c '%a' "$config_file" 2>/dev/null || echo "644")
+    perms=$(stat -c '%a' "$config_file" 2>/dev/null || stat -f '%Lp' "$config_file" 2>/dev/null || echo "644")
     # Check world-readable/writable (last digit should be 0 or 4)
     if [[ "${perms: -1}" != "0" && "${perms: -1}" != "4" ]]; then
         echo "Warning: $config_file has insecure permissions ($perms). Run: chmod 600 $config_file" >&2
@@ -54,7 +54,7 @@ validate_config_values() {
         local value="${!var:-}"
         if [[ -n "$value" ]] && ! [[ "$value" =~ $path_pattern ]]; then
             echo "Error: $var contains invalid characters: $value" >&2
-            ((errors++))
+            errors=$((errors + 1))
         fi
     done
     
@@ -68,16 +68,16 @@ validate_config_values() {
         local value="${!var:-}"
         if [[ -n "$value" ]] && ! [[ "$value" =~ ^[0-9]+$ ]]; then
             echo "Error: $var must be numeric, got: $value" >&2
-            ((errors++))
+            errors=$((errors + 1))
         fi
     done
 
     # Validate positive integer settings (reject 0 and leading-zero forms)
-    for var in KEEP_BACKUPS LOCAL_KEEP_BACKUPS CRON_LOG_MAX_BYTES CRON_LOG_ARCHIVES SCAN_STALL_TIMEOUT; do
+    for var in KEEP_BACKUPS LOCAL_KEEP_BACKUPS CRON_LOG_MAX_BYTES CRON_LOG_ARCHIVES SCAN_STALL_TIMEOUT SCAN_TIMEOUT; do
         local value="${!var:-}"
         if [[ -n "$value" ]] && ! [[ "$value" =~ ^[1-9][0-9]*$ ]]; then
             echo "Error: $var must be a positive integer, got: $value" >&2
-            ((errors++))
+            errors=$((errors + 1))
         fi
     done
     
@@ -87,14 +87,14 @@ validate_config_values() {
         local value="${!var:-}"
         if [[ -n "$value" ]] && ! [[ "$value" =~ ^(true|false)$ ]]; then
             echo "Error: $var must be true/false, got: $value" >&2
-            ((errors++))
+            errors=$((errors + 1))
         fi
     done
     
     # Validate DNS_RETRY_DELAY is a valid float
     if [[ -n "${DNS_RETRY_DELAY:-}" ]] && ! [[ "$DNS_RETRY_DELAY" =~ ^[0-9]+\.?[0-9]*$ ]]; then
         echo "Error: DNS_RETRY_DELAY must be numeric, got: $DNS_RETRY_DELAY" >&2
-        ((errors++))
+        errors=$((errors + 1))
     fi
     
     [[ $errors -eq 0 ]] || return 1

@@ -6,7 +6,7 @@
 // Failures table state
 const failuresPerPage = 25;
 let allFailures = [];
-const getTorMetricsUrl = (fp) => fp ? `https://metrics.1aeo.com/relay/${fp}/` : '#';
+const getTorMetricsUrl = (fp) => fp ? `https://metrics.1aeo.com/relay/${encodeURIComponent(fp)}/` : '#';
 
 // All circuit failure type keys (for extracting from metadata)
 const CIRCUIT_FAILURE_TYPES = [
@@ -108,10 +108,10 @@ async function loadStats() {
         } else if (scanType === 'split') {
             validationMode = `Split (${scanInstances} instances)`;
         }
-        configItems.push(`<span class="detail-label">Scan Mode:</span> <span class="detail-value">${validationMode}</span>`);
+        configItems.push(`<span class="detail-label">Scan Mode:</span> <span class="detail-value">${escapeHtml(validationMode)}</span>`);
         
         // DNS Validation Type (wildcard, etc.)
-        configItems.push(`<span class="detail-label">DNS Type:</span> <span class="detail-value">${meta.mode || 'wildcard'}</span>`);
+        configItems.push(`<span class="detail-label">DNS Type:</span> <span class="detail-value">${escapeHtml(meta.mode || 'wildcard')}</span>`);
         
         if (scanType === 'cross_validate') {
             [['Relays Recovered', cv.relays_improved], ['Wrong IP Partial', cv.wrong_ip_partial]]
@@ -280,8 +280,8 @@ async function loadStats() {
                 : pct(fallback);
             const row = (label, title, items) => `
                 <div class="details-row">
-                    <div class="detail-item"><span class="detail-label" style="color: var(--aeo-green); cursor: help;" title="${title}">${label}:</span></div>
-                    ${items.map(([lbl, v]) => `<div class="detail-item"><span class="detail-label">${lbl}:</span> <span class="detail-value">${v}</span></div>`).join('')}
+                    <div class="detail-item"><span class="detail-label" style="color: var(--aeo-green); cursor: help;" title="${escapeHtml(title)}">${escapeHtml(label)}:</span></div>
+                    ${items.map(([lbl, v]) => `<div class="detail-item"><span class="detail-label">${escapeHtml(lbl)}:</span> <span class="detail-value">${escapeHtml(v)}</span></div>`).join('')}
                 </div>
             `;
             if (rs.share_pct) {
@@ -423,11 +423,13 @@ function displayFailuresPage(page) {
                 const shown = f.status === 'wrong_ip' || err.length <= 120
                     ? err
                     : err.slice(0, 120) + '...';
+                const statusText = String(f.status || 'error');
+                const statusClass = /^[a-zA-Z0-9_-]+$/.test(statusText) ? statusText : 'error';
                 const title = escapeHtml(err).replace(/"/g, '&quot;');
                 return `<tr>
                     <td><strong>${escapeHtml(f.exit_nickname || 'Unknown')}</strong></td>
-                    <td class="fingerprint"><a href="${getTorMetricsUrl(f.exit_fingerprint)}" target="_blank" rel="noopener">${f.exit_fingerprint || ''}</a></td>
-                    <td><span class="status-badge ${f.status || 'error'}">${f.status || 'error'}</span></td>
+                    <td class="fingerprint"><a href="${getTorMetricsUrl(f.exit_fingerprint)}" target="_blank" rel="noopener">${escapeHtml(f.exit_fingerprint || '')}</a></td>
+                    <td><span class="status-badge ${statusClass}">${escapeHtml(statusText)}</span></td>
                     <td style="color: var(--aeo-text-muted); font-size: 0.8rem;" title="${title}">${escapeHtml(shown)}</td>
                 </tr>`;
             }).join('')}</tbody>
